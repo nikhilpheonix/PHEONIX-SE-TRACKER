@@ -38,6 +38,7 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.5")
+    implementation("org.osmdroid:osmdroid-android:6.1.18")
 
     // Room Offline-First Database
     implementation("androidx.room:room-runtime:2.6.1")
