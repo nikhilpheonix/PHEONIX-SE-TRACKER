@@ -7,9 +7,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
@@ -50,10 +53,9 @@ import androidx.core.content.ContextCompat
 import com.pheonixpoly.setracker.location.ShiftLocationService
 import org.json.JSONObject
 import org.osmdroid.config.Configuration
-import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
-import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
@@ -66,19 +68,8 @@ import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.*
 
-// Yahan apna Google Apps Script Web App URL paste karein:
-const val APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwrLgJE-32pUp5evuP_xxH9_ZZknrRme8J5jv6KveqMPApxLVoT2Jkntg3s5bc1rYiJ5A/exec"
-
-val DarkNeonTileSource = object : OnlineTileSourceBase(
-    "CartoDarkMatter", 0, 19, 256, ".png",
-    arrayOf("https://a.basemaps.cartocdn.com/dark_all/", "https://b.basemaps.cartocdn.com/dark_all/")
-) {
-    override fun getTileURLString(pMapTileIndex: Long): String {
-        return baseUrl + MapTileIndex.getZoom(pMapTileIndex) + "/" +
-                MapTileIndex.getX(pMapTileIndex) + "/" +
-                MapTileIndex.getY(pMapTileIndex) + mImageFilenameEnding
-    }
-}
+// Embedded Google Apps Script Web App URL (5 TB Office Drive + Sheet Sync)
+const val APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzYre5EOPcKchVdM2vsQr4_MAmuXdVKIYpvpLuxd3zMQpVGGTQzxzHEPCVr6HVDsO2brA/exec"
 
 data class AdminAccount(val username: String, val password: String)
 
@@ -117,7 +108,9 @@ data class VisitRecord(
     val lng: Double,
     val address: String,
     val description: String,
-    val photo: Bitmap? = null
+    val photo: Bitmap? = null,
+    val isNonPjp: Boolean = false,
+    val gstNumber: String = ""
 )
 
 data class DailyExecutiveReport(
@@ -156,7 +149,7 @@ fun currentTimeString(): String = SimpleDateFormat("hh:mm a", Locale.getDefault(
 fun formatDurationGap(prevMillis: Long, currMillis: Long): String {
     if (prevMillis <= 0L || currMillis <= prevMillis) return ""
     val mins = ((currMillis - prevMillis) / 60000L).toInt()
-    return if (mins >= 60) "${mins / 60}h ${mins % 60}m" else "${mins}m"
+    return if (mins >= 60) "${mins / 60}h ${mins \% 60}m" else "${mins}m"
 }
 
 fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
@@ -170,10 +163,44 @@ fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double 
     return ((r * c) * 10.0).roundToInt() / 10.0
 }
 
+fun createNeonPinDrawable(context: Context, fillColor: Int, label: String): BitmapDrawable {
+    val size = 76
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor; alpha = 95 }
+    canvas.drawCircle(size / 2f, size / 2f, size / 2f - 2f, glowPaint)
+    val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }
+    canvas.drawCircle(size / 2f, size / 2f, size / 2f - 10f, circlePaint)
+    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.rgb(7, 11, 18); style = Paint.Style.STROKE; strokeWidth = 5f
+    }
+    canvas.drawCircle(size / 2f, size / 2f, size / 2f - 10f, borderPaint)
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.BLACK; textSize = 26f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); textAlign = Paint.Align.CENTER
+    }
+    val yPos = size / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+    canvas.drawText(label, size / 2f, yPos, textPaint)
+    return BitmapDrawable(context.resources, bmp)
+}
+
+fun applyDarkNeonMapFilter(mapView: MapView) {
+    val matrix = ColorMatrix(
+        floatArrayOf(
+            -0.85f, 0f, 0f, 0f, 225f,
+            0f, -0.78f, 0f, 0f, 232f,
+            0f, 0f, -0.65f, 0f, 245f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    mapView.overlayManager.tilesOverlay.setColorFilter(ColorMatrixColorFilter(matrix))
+}
+
 fun syncToGoogleSheetAsync(
     date: String, time: String, executive: String, district: String,
     stop: String, shop: String, lat: Double, lng: Double,
-    address: String, description: String, startOdo: String, endOdo: String, bitmap: Bitmap?
+    address: String, description: String, startOdo: String, endOdo: String,
+    gstNumber: String, isNonPjp: Boolean, bitmap: Bitmap?
 ) {
     if (APPS_SCRIPT_URL.isBlank()) return
     thread {
@@ -182,7 +209,8 @@ fun syncToGoogleSheetAsync(
                 put("date", date); put("time", time); put("executive", executive)
                 put("district", district); put("stop", stop); put("shop", shop)
                 put("lat", lat); put("lng", lng); put("address", address)
-                put("description", description); put("startOdo", startOdo); put("endOdo", endOdo)
+                put("description", if (isNonPjp) "[NON-PJP | GST: $gstNumber]$description" else description)
+                put("startOdo", startOdo); put("endOdo", endOdo)
                 if (bitmap != null) {
                     val out = ByteArrayOutputStream()
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
@@ -233,14 +261,14 @@ fun getAddressFromLatLng(context: Context, lat: Double, lng: Double): String {
 
 fun stampGpsOnBitmap(
     original: Bitmap, shopName: String, executiveName: String,
-    lat: Double, lng: Double, address: String
+    lat: Double, lng: Double, address: String, gstLabel: String = ""
 ): Bitmap {
     val targetWidth = 1080
     val scale = targetWidth.toFloat() / original.width.coerceAtLeast(1)
     val scaledHeight = (original.height * scale).toInt().coerceAtLeast(720)
     val scaledPhoto = Bitmap.createScaledBitmap(original, targetWidth, scaledHeight, true)
 
-    val barHeight = 250
+    val barHeight = if (gstLabel.isNotBlank()) 290 else 250
     val finalBitmap = Bitmap.createBitmap(targetWidth, scaledHeight + barHeight, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(finalBitmap)
     canvas.drawBitmap(scaledPhoto, 0f, 0f, null)
@@ -260,9 +288,13 @@ fun stampGpsOnBitmap(
     val ts = SimpleDateFormat("dd.MM.yyyy  hh:mm a", Locale.getDefault()).format(Date())
     val x = 36f; var y = scaledHeight + 56f
     canvas.drawText(shopName.take(36), x, y, titlePaint); y += 50f
-    canvas.drawText("SE: $executiveName   |   $ts", x, y, bodyPaint); y += 48f
-    canvas.drawText("GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lng)}", x, y, bodyPaint); y += 48f
+    canvas.drawText("SE: $executiveName   \vert{}$ts", x, y, bodyPaint); y += 48f
+    canvas.drawText("GPS: ${"\%.5f".format(lat)}, ${"%.5f".format(lng)}", x, y, bodyPaint); y += 48f
     canvas.drawText(address.take(48), x, y, bodyPaint)
+    if (gstLabel.isNotBlank()) {
+        y += 46f
+        canvas.drawText("NON-PJP  |  GST: ${gstLabel.take(20)}", x, y, titlePaint)
+    }
     return finalBitmap
 }
 
@@ -301,7 +333,7 @@ fun parseExcelPjp(rawText: String, defaultDistrict: String, defaultDay: String):
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Configuration.getInstance().userAgentValue = packageName
+        Configuration.getInstance().userAgentValue = "PheonixSETracker/1.0 (Android)"
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -327,832 +359,4 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
-    val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("pheonix_store_v3", Context.MODE_PRIVATE) }
-
-    val admins = remember {
-        mutableStateListOf(
-            AdminAccount("nikhil", prefs.getString("ADMIN_nikhil", "admin123") ?: "admin123"),
-            AdminAccount("shravan", prefs.getString("ADMIN_shravan", "admin123") ?: "admin123")
-        )
-    }
-
-    var loggedInUser by remember { mutableStateOf<String?>(null) }
-    var userRole by remember { mutableStateOf("EXECUTIVE") }
-    var shiftStarted by remember { mutableStateOf(false) }
-    var startOdoSubmitted by remember { mutableStateOf(false) }
-    var startOdoValue by remember { mutableStateOf("") }
-
-    fun getSavedPass(name: String, fallback: String): String =
-        prefs.getString("PASS_${name.lowercase()}", fallback) ?: fallback
-
-    val executives = remember {
-        mutableStateListOf(
-            ExecutiveMember(1, "Ashok Kumar", getSavedPass("Ashok Kumar", "ashok123"), "Tumkur", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(2, "Guru", getSavedPass("Guru", "guru123"), "Dharwad", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(3, "Madhusudhan", getSavedPass("Madhusudhan", "madhu123"), "Tumkur", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(4, "Mallikarjun", getSavedPass("Mallikarjun", "malli123"), "Belgavi", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(5, "Maltesh", getSavedPass("Maltesh", "maltesh123"), "Dharwad", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(6, "Manjunath", getSavedPass("Manjunath", "manju123"), "Mysore", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(7, "Nanjundswamy", getSavedPass("Nanjundswamy", "nanj123"), "Mandya", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(8, "Prajwal", getSavedPass("Prajwal", "prajwal123"), "Chikkaballapur", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(9, "Ranjan", getSavedPass("Ranjan", "ranjan123"), "Bangalore Rural", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(10, "Santhosh", getSavedPass("Santhosh", "santhosh123"), "Kolar", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(11, "Ullas", getSavedPass("Ullas", "ullas123"), "Dakshina Kannada", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(12, "Vikas", getSavedPass("Vikas", "vikas123"), "Hassan", "ACTIVE_PJP", "Thursday-2"),
-            ExecutiveMember(13, "Wali", getSavedPass("Wali", "wali123"), "Bagalkot", "ACTIVE_PJP", "Thursday-2")
-        )
-    }
-
-    val dailyReports = remember {
-        val base = System.currentTimeMillis() - 86400000L
-        mutableStateListOf(
-            DailyExecutiveReport(
-                date = "16.12.2026",
-                executiveName = "Ashok Kumar",
-                district = "Tumakuru",
-                routeDay = "Wednesday-2",
-                startOdo = 122969.0,
-                startTime = "09:31 AM",
-                startLat = 13.3379,
-                startLng = 77.1173,
-                startAddress = "Tumakuru Town",
-                endOdo = 123140.0,
-                visits = listOf(
-                    VisitRecord(1, "Sri Lakshmi Ranganatha Hardware", "11:21 AM", base + 6600000L, 13.5620, 76.9520, "Sira Taluk", "Order placed"),
-                    VisitRecord(2, "Mathaji Electricals & Hardware", "11:55 AM", base + 8640000L, 13.6810, 76.8900, "Bukkapatna", "Payment follow-up"),
-                    VisitRecord(3, "Siddu Electricals & Hardware", "12:40 PM", base + 11340000L, 13.7020, 76.8850, "Bukkapatna", "New display"),
-                    VisitRecord(4, "Balaji Electricals", "01:29 PM", base + 14280000L, 13.7200, 76.8800, "Bukkapatna", "Stock check"),
-                    VisitRecord(5, "Harsha Enterprises", "01:41 PM", base + 15000000L, 13.7450, 76.8980, "Maruthinagara, Sira", "Sample given")
-                ),
-                endLat = 13.3350, endLng = 77.1150, endAddress = "Tumakuru", endTime = "07:33 PM",
-                lastLat = 13.3350, lastLng = 77.1150, lastAddress = "Tumakuru", lastUpdatedTime = "07:33 PM"
-            )
-        )
-    }
-
-    val currentExec = executives.find { it.name.equals(loggedInUser, ignoreCase = true) }
-
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        when {
-            loggedInUser == null -> LoginScreen(admins, executives) { username, isAdmin ->
-                loggedInUser = username; userRole = if (isAdmin) "ADMIN" else "EXECUTIVE"
-            }
-            userRole == "ADMIN" -> AdminScaffoldScreen(
-                admins, executives, dailyReports,
-                onSaveAdmin = { u, p -> prefs.edit().putString("ADMIN_${u.lowercase()}", p).apply() },
-                onSaveExecPass = { u, p -> prefs.edit().putString("PASS_${u.lowercase()}", p).apply() },
-                onLogout = { loggedInUser = null }
-            )
-            !shiftStarted -> ShiftConsentScreen(loggedInUser!!, { onStartShiftGps(); shiftStarted = true }, { loggedInUser = null })
-            !startOdoSubmitted -> CompulsoryOdometerScreen(
-                title = "Starting Odometer (Compulsory)",
-                subtitle = "Enter exact decimal reading & verify GPS photo preview",
-                onConfirm = { reading, bmp, lat, lng, addr ->
-                    startOdoValue = reading; startOdoSubmitted = true
-                    val today = todayDateString(); val now = currentTimeString()
-                    val todayPending = currentExec?.pjpShops?.filter { it.visitDay.equals(currentExec.routeDay, true) } ?: emptyList()
-                    syncToGoogleSheetAsync(today, now, loggedInUser!!, currentExec?.district ?: "Karnataka", "START", "Starting Odometer", lat, lng, addr, "", reading, "", bmp)
-                    dailyReports.removeAll { it.date == today && it.executiveName.equals(loggedInUser, true) }
-                    dailyReports.add(
-                        0,
-                        DailyExecutiveReport(
-                            date = today, executiveName = loggedInUser!!, district = currentExec?.district ?: "Karnataka",
-                            routeDay = currentExec?.routeDay ?: "Thursday-2", startOdo = reading.toDoubleOrNull() ?: 0.0,
-                            startTime = now, startLat = lat, startLng = lng, startAddress = addr, startPhoto = bmp,
-                            pendingShops = todayPending, lastLat = lat, lastLng = lng, lastAddress = addr, lastUpdatedTime = now
-                        )
-                    )
-                }
-            )
-            else -> ExecutivePjpWorkflowScreen(
-                executive = currentExec ?: ExecutiveMember(0, loggedInUser!!, "", "Karnataka", "ACTIVE_PJP"),
-                startOdometer = startOdoValue,
-                onVisitComplete = { shopId, stampedPhoto, lat, lng, address, time, desc ->
-                    val millis = System.currentTimeMillis()
-                    val idx = executives.indexOfFirst { it.name.equals(loggedInUser, true) }
-                    var visitedShopName = ""
-                    if (idx >= 0) {
-                        val exec = executives[idx]
-                        executives[idx] = exec.copy(pjpShops = exec.pjpShops.map {
-                            if (it.id == shopId) {
-                                visitedShopName = it.shopName
-                                it.copy(status = "VISITED", photoBitmap = stampedPhoto, lat = lat, lng = lng, address = address, visitTime = time, visitMillis = millis, description = desc)
-                            } else it
-                        })
-                    }
-                    val today = todayDateString()
-                    val rIdx = dailyReports.indexOfFirst { it.date == today && it.executiveName.equals(loggedInUser, true) }
-                    val stopNum = if (rIdx >= 0) dailyReports[rIdx].visits.size + 1 else 1
-                    syncToGoogleSheetAsync(today, time, loggedInUser!!, currentExec?.district ?: "Karnataka", stopNum.toString(), visitedShopName, lat, lng, address, desc, startOdoValue, "", stampedPhoto)
-                    if (rIdx >= 0) {
-                        val r = dailyReports[rIdx]
-                        dailyReports[rIdx] = r.copy(
-                            visits = r.visits + VisitRecord(stopNum, visitedShopName.ifBlank { "Shop Visit" }, time, millis, lat, lng, address, desc, stampedPhoto),
-                            pendingShops = r.pendingShops.filterNot { it.id == shopId },
-                            lastLat = lat, lastLng = lng, lastAddress = address, lastUpdatedTime = time
-                        )
-                    }
-                },
-                onEndShift = { endOdoStr, endBmp, endLat, endLng, endAddr ->
-                    val endVal = endOdoStr.toDoubleOrNull(); val endTime = currentTimeString(); val today = todayDateString()
-                    syncToGoogleSheetAsync(today, endTime, loggedInUser!!, currentExec?.district ?: "Karnataka", "END", "Ending Odometer", endLat, endLng, endAddr, "", startOdoValue, endOdoStr, endBmp)
-                    val rIdx = dailyReports.indexOfFirst { it.date == today && it.executiveName.equals(loggedInUser, true) }
-                    if (rIdx >= 0 && endVal != null) {
-                        dailyReports[rIdx] = dailyReports[rIdx].copy(
-                            endOdo = endVal, endLat = endLat, endLng = endLng, endAddress = endAddr,
-                            endTime = endTime, endPhoto = endBmp, lastLat = endLat, lastLng = endLng, lastAddress = endAddr, lastUpdatedTime = endTime
-                        )
-                    }
-                    onStopShiftGps(); shiftStarted = false; startOdoSubmitted = false; loggedInUser = null
-                }
-            )
-        }
-    }
-}
-
-@Composable
-fun LoginScreen(admins: List<AdminAccount>, executives: List<ExecutiveMember>, onLogin: (String, Boolean) -> Unit) {
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-    Column(modifier = Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Image(painter = painterResource(id = R.drawable.pheonix_logo), contentDescription = "Logo", modifier = Modifier.size(110.dp).clip(CircleShape))
-        Spacer(Modifier.height(16.dp))
-        Text("PHEONIX SE TRACKER", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFFF59E0B))
-        Text("Phoenix Poly Products Pvt. Ltd.", fontSize = 13.sp, color = Color.Gray)
-        Spacer(Modifier.height(28.dp))
-        OutlinedTextField(value = username, onValueChange = { username = it; errorMsg = null }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(value = password, onValueChange = { password = it; errorMsg = null }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-        if (errorMsg != null) { Spacer(Modifier.height(8.dp)); Text(errorMsg!!, color = Color(0xFFEF4444), fontSize = 12.sp) }
-        Spacer(Modifier.height(20.dp))
-        Button(onClick = {
-            val u = username.trim(); val p = password.trim()
-            val admin = admins.find { it.username.equals(u, true) && it.password == p }
-            if (admin != null) onLogin(admin.username, true)
-            else {
-                val exec = executives.find { it.name.equals(u, true) && it.password == p && it.active }
-                if (exec != null) onLogin(exec.name, false) else errorMsg = "Invalid Username or Password"
-            }
-        }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(10.dp)) {
-            Text("LOGIN TO SHIFT", fontWeight = FontWeight.Bold, color = Color.Black)
-        }
-    }
-}
-
-@Composable
-fun AdminScaffoldScreen(
-    admins: MutableList<AdminAccount>, executives: MutableList<ExecutiveMember>, dailyReports: List<DailyExecutiveReport>,
-    onSaveAdmin: (String, String) -> Unit, onSaveExecPass: (String, String) -> Unit, onLogout: () -> Unit
-) {
-    var selectedTab by remember { mutableStateOf(0) }
-    var showSettings by remember { mutableStateOf(false) }
-
-    if (showSettings) {
-        AdminSettingsScreen(admins, executives, onSaveAdmin, onSaveExecPass, { showSettings = false }, onLogout)
-        return
-    }
-    Scaffold(
-        containerColor = Color(0xFF070B12),
-        bottomBar = {
-            NavigationBar(containerColor = Color(0xFF0F172A)) {
-                NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0 }, icon = { Text("🟢", fontSize = 16.sp) }, label = { Text("Live Info", fontSize = 12.sp, color = if (selectedTab == 0) Color(0xFF22D3EE) else Color.Gray) })
-                NavigationBarItem(selected = selectedTab == 1, onClick = { selectedTab = 1 }, icon = { Text("📋", fontSize = 17.sp) }, label = { Text("PJP", fontSize = 12.sp, color = if (selectedTab == 1) Color(0xFFF59E0B) else Color.Gray) })
-                NavigationBarItem(selected = selectedTab == 2, onClick = { selectedTab = 2 }, icon = { Text("🗺️", fontSize = 17.sp) }, label = { Text("History", fontSize = 12.sp, color = if (selectedTab == 2) Color(0xFF22D3EE) else Color.Gray) })
-            }
-        }
-    ) { pv ->
-        Box(modifier = Modifier.fillMaxSize().padding(pv)) {
-            when (selectedTab) {
-                0 -> AdminLiveInfoScreen(dailyReports) { showSettings = true }
-                1 -> AdminPjpPanelScreen(executives) { showSettings = true }
-                2 -> AdminHistoryScreen(dailyReports) { showSettings = true }
-            }
-        }
-    }
-}
-
-@Composable
-fun AdminTopHeader(title: String, subtitle: String, onOpenSettings: () -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFFF59E0B))
-            Text(subtitle, fontSize = 11.sp, color = Color(0xFF94A3B8))
-        }
-        IconButton(onClick = onOpenSettings) { Text("⚙️", fontSize = 22.sp) }
-    }
-}
-
-@Composable
-fun AdminSettingsScreen(
-    admins: MutableList<AdminAccount>, executives: MutableList<ExecutiveMember>,
-    onSaveAdmin: (String, String) -> Unit, onSaveExecPass: (String, String) -> Unit,
-    onBack: () -> Unit, onLogout: () -> Unit
-) {
-    var newAdminUser by remember { mutableStateOf("") }; var newAdminPass by remember { mutableStateOf("") }
-    var newExecName by remember { mutableStateOf("") }; var newExecPass by remember { mutableStateOf("") }; var newExecDist by remember { mutableStateOf("") }
-
-    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF070B12)).padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            TextButton(onClick = onBack) { Text("← Back", color = Color(0xFF22D3EE)) }
-            Text("Settings", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B), modifier = Modifier.weight(1f))
-            TextButton(onClick = onLogout) { Text("Logout", color = Color(0xFFEF4444)) }
-        }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text("Add / Update Admin", color = Color(0xFF22D3EE), fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(value = newAdminUser, onValueChange = { newAdminUser = it }, label = { Text("Username") }, modifier = Modifier.weight(1f))
-                            OutlinedTextField(value = newAdminPass, onValueChange = { newAdminPass = it }, label = { Text("Password") }, modifier = Modifier.weight(1f))
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Button(onClick = {
-                            if (newAdminUser.isNotBlank() && newAdminPass.isNotBlank()) {
-                                val u = newAdminUser.trim(); val p = newAdminPass.trim()
-                                val idx = admins.indexOfFirst { it.username.equals(u, true) }
-                                if (idx >= 0) admins[idx] = AdminAccount(u, p) else admins.add(AdminAccount(u, p))
-                                onSaveAdmin(u, p); newAdminUser = ""; newAdminPass = ""
-                            }
-                        }, modifier = Modifier.fillMaxWidth()) { Text("Save Admin", color = Color.Black, fontWeight = FontWeight.Bold) }
-                        admins.forEach { a ->
-                            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("${a.username} (Admin)", color = Color.White, modifier = Modifier.weight(1f), fontSize = 13.sp)
-                                if (admins.size > 1) TextButton(onClick = { admins.remove(a) }) { Text("Remove", color = Color(0xFFEF4444), fontSize = 12.sp) }
-                            }
-                        }
-                    }
-                }
-            }
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text("Add New Sales Executive", color = Color(0xFFF59E0B), fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(6.dp))
-                        OutlinedTextField(value = newExecName, onValueChange = { newExecName = it }, label = { Text("Full Name") }, modifier = Modifier.fillMaxWidth())
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(value = newExecPass, onValueChange = { newExecPass = it }, label = { Text("Password") }, modifier = Modifier.weight(1f))
-                            OutlinedTextField(value = newExecDist, onValueChange = { newExecDist = it }, label = { Text("District") }, modifier = Modifier.weight(1f))
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Button(onClick = {
-                            if (newExecName.isNotBlank() && newExecPass.isNotBlank()) {
-                                onSaveExecPass(newExecName.trim(), newExecPass.trim())
-                                executives.add(ExecutiveMember(executives.size + 1, newExecName.trim(), newExecPass.trim(), newExecDist.ifBlank { "Karnataka" }, "ACTIVE_PJP"))
-                                newExecName = ""; newExecPass = ""; newExecDist = ""
-                            }
-                        }, modifier = Modifier.fillMaxWidth()) { Text("+ Add Executive", color = Color.Black, fontWeight = FontWeight.Bold) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun AdminLiveInfoScreen(dailyReports: List<DailyExecutiveReport>, onOpenSettings: () -> Unit) {
-    val today = todayDateString()
-    val todayReports = dailyReports.filter { it.date == today }
-    var selectedReport by remember { mutableStateOf<DailyExecutiveReport?>(null) }
-
-    if (selectedReport != null) {
-        NeonVisualRouteMapScreen(selectedReport!!) { selectedReport = null }
-    } else {
-        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            AdminTopHeader("LIVE INFO • $today", "Tap executive to open real road map & photos", onOpenSettings)
-            if (todayReports.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No executive logged in today yet.", color = Color.Gray) }
-            } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(todayReports) { report ->
-                        val isEnded = report.endOdo != null
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), modifier = Modifier.fillMaxWidth().clickable { selectedReport = report }) {
-                            Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(12.dp).clip(CircleShape).background(if (isEnded) Color(0xFFEF4444) else Color(0xFF10B981)))
-                                Spacer(Modifier.width(12.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(report.executiveName, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 16.sp)
-                                    Text("${report.district} • ${report.visits.size} visited • ${report.pendingShops.size} pending", fontSize = 12.sp, color = Color(0xFF94A3B8))
-                                    if (report.lastAddress.isNotBlank()) Text("Now: ${report.lastAddress} (${report.lastUpdatedTime})", fontSize = 11.sp, color = Color(0xFF22D3EE))
-                                }
-                                Text(if (isEnded) "${report.travelledKm} km" else "LIVE", color = if (isEnded) Color(0xFFEF4444) else Color(0xFF10B981), fontWeight = FontWeight.ExtraBold)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun AdminHistoryScreen(dailyReports: List<DailyExecutiveReport>, onOpenSettings: () -> Unit) {
-    var selectedDate by remember { mutableStateOf<String?>(null) }
-    var selectedReport by remember { mutableStateOf<DailyExecutiveReport?>(null) }
-    val sdf = remember { SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()) }
-    val dates = remember(dailyReports.size) {
-        dailyReports.map { it.date }.distinct().sortedByDescending { try { sdf.parse(it)?.time ?: 0L } catch (_: Exception) { 0L } }
-    }
-    when {
-        selectedReport != null -> NeonVisualRouteMapScreen(selectedReport!!) { selectedReport = null }
-        selectedDate != null -> {
-            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-                AdminTopHeader("Audit Reports • $selectedDate", "Tap executive for real road map & photos", onOpenSettings)
-                TextButton(onClick = { selectedDate = null }) { Text("← Back to Dates", color = Color(0xFF22D3EE)) }
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(dailyReports.filter { it.date == selectedDate }) { report ->
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), modifier = Modifier.fillMaxWidth().clickable { selectedReport = report }) {
-                            Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(report.executiveName, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 16.sp)
-                                    Text("${report.district} • ${report.visits.size} visits", fontSize = 12.sp, color = Color(0xFF94A3B8))
-                                }
-                                Text(if (report.endOdo != null) "${report.travelledKm} km" else "LIVE", color = Color(0xFFF59E0B), fontWeight = FontWeight.ExtraBold)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        else -> {
-            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-                AdminTopHeader("REPORT HISTORY", "Select a date to view audit maps", onOpenSettings)
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(dates) { dateStr ->
-                        val count = dailyReports.count { it.date == dateStr }
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), modifier = Modifier.fillMaxWidth().clickable { selectedDate = dateStr }) {
-                            Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(dateStr, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 16.sp)
-                                    Text("$count executive report(s)", fontSize = 12.sp, color = Color(0xFF94A3B8))
-                                }
-                                Text("→", color = Color(0xFF22D3EE), fontSize = 18.sp)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
-    var photoModalTitle by remember { mutableStateOf<String?>(null) }
-    var photoModalBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var photoModalSub by remember { mutableStateOf("") }
-
-    val totalGpsKm = remember(report.visits.size, report.endLat, report.endLng) {
-        var sum = 0.0
-        for (i in 1 until report.visits.size) {
-            sum += haversineKm(report.visits[i - 1].lat, report.visits[i - 1].lng, report.visits[i].lat, report.visits[i].lng)
-        }
-        if (report.visits.isNotEmpty() && report.endLat != null && report.endLng != null) {
-            sum += haversineKm(report.visits.last().lat, report.visits.last().lng, report.endLat, report.endLng)
-        }
-        ((sum) * 10.0).roundToInt() / 10.0
-    }
-
-    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF060A10)).padding(14.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Image(painter = painterResource(id = R.drawable.pheonix_logo), contentDescription = "Logo", modifier = Modifier.size(44.dp).clip(CircleShape))
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text("FIELD ROUTE AUDIT | ${report.executiveName.uppercase()}", fontWeight = FontWeight.ExtraBold, color = Color(0xFFF59E0B), fontSize = 14.sp)
-                Text("${report.district}, Karnataka • ${report.date}", color = Color(0xFF94A3B8), fontSize = 11.sp)
-            }
-            TextButton(onClick = onBack) { Text("Back", color = Color(0xFF22D3EE)) }
-        }
-        Spacer(Modifier.height(8.dp))
-
-        // REAL DARK-MODE OPENSTREETMAP (CARTO DARK MATTER)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(270.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .border(1.dp, Color(0xFF22D3EE).copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-        ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    MapView(ctx).apply {
-                        setTileSource(DarkNeonTileSource)
-                        setMultiTouchControls(true)
-                        controller.setZoom(12.0)
-                    }
-                },
-                update = { mapView ->
-                    mapView.overlays.clear()
-                    val routePoints = mutableListOf<GeoPoint>()
-
-                    if (report.startLat != null && report.startLng != null) {
-                        val sp = GeoPoint(report.startLat, report.startLng)
-                        routePoints.add(sp)
-                        mapView.overlays.add(Marker(mapView).apply {
-                            position = sp; title = "START (${report.startOdo} km)"; snippet = report.startTime
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                        })
-                    }
-                    report.visits.forEach { v ->
-                        val vp = GeoPoint(v.lat, v.lng)
-                        routePoints.add(vp)
-                        mapView.overlays.add(Marker(mapView).apply {
-                            position = vp; title = "${v.stopNumber}. ${v.shopName}"; snippet = "${v.time} • ${v.address}"
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                        })
-                    }
-                    if (report.endLat != null && report.endLng != null) {
-                        val ep = GeoPoint(report.endLat, report.endLng)
-                        routePoints.add(ep)
-                        mapView.overlays.add(Marker(mapView).apply {
-                            position = ep; title = "END (${report.endOdo} km)"; snippet = report.endTime
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                        })
-                    }
-
-                    if (routePoints.size >= 2) {
-                        val poly = Polyline().apply {
-                            setPoints(routePoints)
-                            outlinePaint.color = android.graphics.Color.rgb(34, 211, 238)
-                            outlinePaint.strokeWidth = 9f
-                        }
-                        mapView.overlays.add(0, poly)
-                        val box = BoundingBox.fromGeoPoints(routePoints)
-                        mapView.post { try { mapView.zoomToBoundingBox(box, true, 70) } catch (_: Exception) {} }
-                    } else if (routePoints.size == 1) {
-                        mapView.controller.setCenter(routePoints[0])
-                        mapView.controller.setZoom(15.0)
-                    }
-                    mapView.invalidate()
-                }
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            // Starting Odometer Card (Clickable for Photo)
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0A2218)),
-                    modifier = Modifier.fillMaxWidth().clickable {
-                        photoModalTitle = "Starting Odometer (${report.startOdo} km)"
-                        photoModalBitmap = report.startPhoto
-                        photoModalSub = "${report.startTime} • ${report.startAddress}"
-                    }
-                ) {
-                    Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(26.dp).clip(CircleShape).background(Color(0xFF10B981)), contentAlignment = Alignment.Center) {
-                            Text("S", color = Color.Black, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("START ODO: ${report.startOdo} km", color = Color(0xFF10B981), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text("${report.startTime} • ${report.startAddress}", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                        }
-                        Text(if (report.startPhoto != null) "📷" else "•", fontSize = 16.sp)
-                    }
-                }
-            }
-
-            // Shop Visit Cards (Clickable for Photo + Distance + Time Gap)
-            items(report.visits.size) { i ->
-                val v = report.visits[i]
-                val segKm = if (i > 0) haversineKm(report.visits[i - 1].lat, report.visits[i - 1].lng, v.lat, v.lng) else 0.0
-                val timeGap = if (i > 0) formatDurationGap(report.visits[i - 1].millis, v.millis) else ""
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
-                    modifier = Modifier.fillMaxWidth().clickable {
-                        photoModalTitle = "${v.stopNumber}. ${v.shopName}"
-                        photoModalBitmap = v.photo
-                        photoModalSub = "${v.time} • ${v.address}\n${v.description}"
-                    }
-                ) {
-                    Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(28.dp).clip(CircleShape).background(Color(0xFFF59E0B)), contentAlignment = Alignment.Center) {
-                            Text("${v.stopNumber}", color = Color.Black, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(v.shopName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text("${v.time}${if (i > 0) "  |  +${segKm} km" else ""}${if (timeGap.isNotBlank()) "  |  ⏱ $timeGap" else ""}", color = Color(0xFF22D3EE), fontSize = 11.sp)
-                            Text(v.address, color = Color(0xFF94A3B8), fontSize = 10.sp)
-                            if (v.description.isNotBlank()) Text("Note: ${v.description}", color = Color(0xFFF59E0B), fontSize = 11.sp)
-                        }
-                        Text(if (v.photo != null) "📷" else "•", fontSize = 16.sp)
-                    }
-                }
-            }
-
-            // Ending Odometer Card (Clickable for Photo)
-            if (report.endOdo != null) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF2D1618)),
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            photoModalTitle = "Ending Odometer (${report.endOdo} km)"
-                            photoModalBitmap = report.endPhoto
-                            photoModalSub = "${report.endTime} • ${report.endAddress}"
-                        }
-                    ) {
-                        Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(26.dp).clip(CircleShape).background(Color(0xFFEF4444)), contentAlignment = Alignment.Center) {
-                                Text("E", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("END ODO: ${report.endOdo} km", color = Color(0xFFEF4444), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                Text("${report.endTime} • ${report.endAddress}", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                            }
-                            Text(if (report.endPhoto != null) "📷" else "•", fontSize = 16.sp)
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFF0F172A))
-                .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f), RoundedCornerShape(12.dp)).padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("TOTAL ODOMETER DISTANCE", color = Color(0xFF94A3B8), fontSize = 9.sp)
-                Text(if (report.endOdo != null) "${report.travelledKm} km" else "LIVE", color = Color(0xFFF59E0B), fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
-                Text("Start: ${report.startOdo} • End: ${report.endOdo ?: "-"}", color = Color.Gray, fontSize = 9.sp)
-            }
-            Box(Modifier.width(1.dp).height(44.dp).background(Color(0xFF334155)))
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("ACTUAL ROAD DISTANCE (GPS)", color = Color(0xFF94A3B8), fontSize = 9.sp)
-                Text("$totalGpsKm km", color = Color(0xFF22D3EE), fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
-                Text("${report.visits.size} Shop Visits Verified", color = Color.Gray, fontSize = 9.sp)
-            }
-        }
-    }
-
-    if (photoModalTitle != null) {
-        AlertDialog(
-            onDismissRequest = { photoModalTitle = null },
-            title = { Text(photoModalTitle!!) },
-            text = {
-                Column {
-                    if (photoModalBitmap != null) {
-                        Image(bitmap = photoModalBitmap!!.asImageBitmap(), contentDescription = "Photo", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().height(280.dp).clip(RoundedCornerShape(8.dp)))
-                    } else Text("No photo captured.", color = Color.Gray)
-                    Spacer(Modifier.height(8.dp))
-                    Text(photoModalSub, color = Color.LightGray, fontSize = 12.sp)
-                }
-            },
-            confirmButton = { Button(onClick = { photoModalTitle = null }) { Text("Close", color = Color.Black) } }
-        )
-    }
-}
-
-@Composable
-fun AdminPjpPanelScreen(executives: MutableList<ExecutiveMember>, onOpenSettings: () -> Unit) {
-    var selectedExecForPjp by remember { mutableStateOf<ExecutiveMember?>(null) }
-    var routeDayInput by remember { mutableStateOf("Thursday-2") }
-    var shopsTextInput by remember { mutableStateOf("") }
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        AdminTopHeader("WEEKLY PJP UPLOAD", "Paste Excel rows (A–AL) per executive", onOpenSettings)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(executives) { exec ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
-                    Row(Modifier.padding(14.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(exec.name, fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("${exec.district} • ${exec.routeDay} • ${exec.pjpShops.size} shops", fontSize = 12.sp, color = Color(0xFF94A3B8))
-                        }
-                        Button(onClick = { selectedExecForPjp = exec; routeDayInput = exec.routeDay; shopsTextInput = "" }) {
-                            Text("Paste PJP", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (selectedExecForPjp != null) {
-        val count = remember(shopsTextInput, routeDayInput) { parseExcelPjp(shopsTextInput, selectedExecForPjp!!.district, routeDayInput).size }
-        AlertDialog(
-            onDismissRequest = { selectedExecForPjp = null },
-            title = { Text("Paste Excel PJP: ${selectedExecForPjp!!.name}") },
-            text = {
-                Column {
-                    OutlinedTextField(value = routeDayInput, onValueChange = { routeDayInput = it }, label = { Text("Route Day (e.g. Thursday-2)") }, modifier = Modifier.fillMaxWidth())
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = shopsTextInput, onValueChange = { shopsTextInput = it }, label = { Text("Paste PHNX DEALER DATA rows") }, modifier = Modifier.fillMaxWidth().height(150.dp))
-                    Spacer(Modifier.height(6.dp))
-                    Text("Detected $count valid shops", color = if (count > 0) Color(0xFF10B981) else Color.Gray, fontSize = 12.sp)
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val idx = executives.indexOfFirst { it.id == selectedExecForPjp!!.id }
-                    if (idx >= 0) executives[idx] = executives[idx].copy(routeDay = routeDayInput.trim(), pjpShops = parseExcelPjp(shopsTextInput, selectedExecForPjp!!.district, routeDayInput.trim()))
-                    selectedExecForPjp = null
-                }) { Text("Save PJP", color = Color.Black) }
-            },
-            dismissButton = { TextButton(onClick = { selectedExecForPjp = null }) { Text("Cancel") } }
-        )
-    }
-}
-
-@Composable
-fun ShiftConsentScreen(executiveName: String, onStartShift: () -> Unit, onLogout: () -> Unit) {
-    val permissions = remember {
-        mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.CAMERA).apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
-        }.toTypedArray()
-    }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { onStartShift() }
-    Column(modifier = Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-        Text("Welcome, $executiveName", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
-        Spacer(Modifier.height(12.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
-            Text("GPS tracking & camera run ONLY during your active shift and stop automatically when you end your shift.", modifier = Modifier.padding(16.dp), color = Color.LightGray, fontSize = 13.sp)
-        }
-        Spacer(Modifier.height(20.dp))
-        Button(onClick = { launcher.launch(permissions) }, modifier = Modifier.fillMaxWidth().height(54.dp)) {
-            Text("I AGREE & START WORKING SHIFT", color = Color.Black, fontWeight = FontWeight.Bold)
-        }
-        TextButton(onClick = onLogout, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Logout") }
-    }
-}
-
-@Composable
-fun CompulsoryOdometerScreen(title: String, subtitle: String, onConfirm: (String, Bitmap, Double, Double, String) -> Unit) {
-    val context = LocalContext.current
-    var reading by remember { mutableStateOf("") }
-    var capturedBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    val liveLoc = remember { getBestLastLocation(context) }
-    var lat by remember { mutableStateOf(liveLoc?.latitude ?: 12.9716) }
-    var lng by remember { mutableStateOf(liveLoc?.longitude ?: 77.5946) }
-    var addr by remember { mutableStateOf(getAddressFromLatLng(context, lat, lng)) }
-
-    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        if (bitmap != null) {
-            val loc = getBestLastLocation(context)
-            lat = loc?.latitude ?: lat; lng = loc?.longitude ?: lng
-            addr = getAddressFromLatLng(context, lat, lng)
-            capturedBitmap = stampGpsOnBitmap(bitmap, "Starting Odometer", "Odometer", lat, lng, addr)
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-        Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B))
-        Text(subtitle, fontSize = 13.sp, color = Color.LightGray)
-        Spacer(Modifier.height(10.dp))
-        // Live GPS Banner BEFORE taking photo
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0A2218)), modifier = Modifier.fillMaxWidth()) {
-            Text("📍 Live GPS: $addr\n${"%.5f".format(lat)}, ${"%.5f".format(lng)}", color = Color(0xFF10B981), fontSize = 11.sp, modifier = Modifier.padding(10.dp))
-        }
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(value = reading, onValueChange = { if (it.matches(Regex("^\\d*(\\.\\d?)?$"))) reading = it }, label = { Text("Odometer KM") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(12.dp))
-        if (capturedBitmap != null) {
-            Image(bitmap = capturedBitmap!!.asImageBitmap(), contentDescription = "Odometer", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(10.dp)))
-            Spacer(Modifier.height(8.dp))
-        }
-        OutlinedButton(onClick = { cameraLauncher.launch(null) }, modifier = Modifier.fillMaxWidth().height(50.dp)) {
-            Text(if (capturedBitmap != null) "Retake Photo (Not Clear)" else "Open HD GPS Camera")
-        }
-        Spacer(Modifier.height(20.dp))
-        Button(onClick = { if (reading.isNotBlank() && capturedBitmap != null) onConfirm(reading, capturedBitmap!!, lat, lng, addr) }, enabled = reading.isNotBlank() && capturedBitmap != null, modifier = Modifier.fillMaxWidth().height(54.dp)) {
-            Text("CONFIRM & OPEN TODAY'S PJP", color = Color.Black, fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-fun ExecutivePjpWorkflowScreen(
-    executive: ExecutiveMember, startOdometer: String,
-    onVisitComplete: (Int, Bitmap, Double, Double, String, String, String) -> Unit,
-    onEndShift: (String, Bitmap, Double, Double, String) -> Unit
-) {
-    val context = LocalContext.current
-    var showAllDays by remember { mutableStateOf(false) }
-    var showEndDialog by remember { mutableStateOf(false) }
-    var endOdo by remember { mutableStateOf("") }
-    var endPhoto by remember { mutableStateOf<Bitmap?>(null) }
-    val initLoc = remember { getBestLastLocation(context) }
-    var endLat by remember { mutableStateOf(initLoc?.latitude ?: 12.9716) }
-    var endLng by remember { mutableStateOf(initLoc?.longitude ?: 77.5946) }
-    var endAddr by remember { mutableStateOf(getAddressFromLatLng(context, endLat, endLng)) }
-
-    var activeShop by remember { mutableStateOf<PjpShop?>(null) }
-    var pendingPhoto by remember { mutableStateOf<Bitmap?>(null) }
-    var pendingLat by remember { mutableStateOf(endLat) }
-    var pendingLng by remember { mutableStateOf(endLng) }
-    var pendingAddr by remember { mutableStateOf(endAddr) }
-    var descInput by remember { mutableStateOf("") }
-
-    val shopCam = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        val shop = activeShop
-        if (bitmap != null && shop != null) {
-            val loc = getBestLastLocation(context)
-            pendingLat = loc?.latitude ?: pendingLat; pendingLng = loc?.longitude ?: pendingLng
-            pendingAddr = getAddressFromLatLng(context, pendingLat, pendingLng)
-            pendingPhoto = stampGpsOnBitmap(bitmap, shop.shopName, executive.name, pendingLat, pendingLng, pendingAddr)
-            descInput = ""
-        }
-    }
-    val endCam = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        if (bitmap != null) {
-            val loc = getBestLastLocation(context)
-            endLat = loc?.latitude ?: endLat; endLng = loc?.longitude ?: endLng
-            endAddr = getAddressFromLatLng(context, endLat, endLng)
-            endPhoto = stampGpsOnBitmap(bitmap, "Ending Odometer", executive.name, endLat, endLng, endAddr)
-        }
-    }
-
-    val displayed = remember(executive.pjpShops, showAllDays, executive.routeDay) {
-        if (showAllDays) executive.pjpShops else executive.pjpShops.filter { it.visitDay.equals(executive.routeDay, true) }
-    }
-
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("LIVE SHIFT • ${executive.name}", fontWeight = FontWeight.ExtraBold, color = Color(0xFF22D3EE), fontSize = 18.sp)
-        Text("Start ODO: $startOdometer km • 📍 $endAddr", fontSize = 11.sp, color = Color(0xFF10B981))
-        Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Today's PJP (${displayed.count { it.status == "VISITED" }}/${displayed.size})", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            TextButton(onClick = { showAllDays = !showAllDays }) { Text(if (showAllDays) "Today Only" else "Show All", color = Color(0xFFF59E0B)) }
-        }
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(displayed) { shop ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
-                    Row(Modifier.padding(12.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        if (shop.photoBitmap != null) Image(bitmap = shop.photoBitmap.asImageBitmap(), contentDescription = "Photo", contentScale = ContentScale.Crop, modifier = Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)))
-                        else Box(Modifier.size(12.dp).clip(CircleShape).background(if (shop.status == "MISSED") Color(0xFFEF4444) else Color(0xFF64748B)))
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(shop.shopName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text("${shop.location} • ${shop.visitDay}", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                        }
-                        if (shop.status == "VISITED") Text("✓ Visited", color = Color(0xFF10B981), fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                        else Button(onClick = { activeShop = shop; shopCam.launch(null) }, modifier = Modifier.height(34.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
-                            Text("GPS Cam", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-        Button(onClick = { showEndDialog = true }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)), modifier = Modifier.fillMaxWidth().height(52.dp)) {
-            Text("END SHIFT & CAPTURE ENDING ODOMETER", color = Color.White, fontWeight = FontWeight.Bold)
-        }
-    }
-
-    if (pendingPhoto != null && activeShop != null) {
-        AlertDialog(
-            onDismissRequest = { pendingPhoto = null; activeShop = null },
-            title = { Text("Preview & Confirm: ${activeShop!!.shopName}") },
-            text = {
-                Column {
-                    Image(bitmap = pendingPhoto!!.asImageBitmap(), contentDescription = "GPS Preview", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().height(210.dp).clip(RoundedCornerShape(8.dp)))
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value = descInput, onValueChange = { descInput = it }, label = { Text("Description (Order / Payment / Note)") }, modifier = Modifier.fillMaxWidth().height(85.dp))
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    onVisitComplete(activeShop!!.id, pendingPhoto!!, pendingLat, pendingLng, pendingAddr, currentTimeString(), descInput.trim())
-                    pendingPhoto = null; activeShop = null
-                }) { Text("Save Visit", color = Color.Black) }
-            },
-            dismissButton = {
-                TextButton(onClick = { shopCam.launch(null) }) { Text("Retake Photo", color = Color(0xFFF59E0B)) }
-            }
-        )
-    }
-
-    if (showEndDialog) {
-        AlertDialog(
-            onDismissRequest = { showEndDialog = false },
-            title = { Text("Ending Odometer & HD GPS Photo") },
-            text = {
-                Column {
-                    Text("📍 $endAddr", color = Color(0xFF10B981), fontSize = 11.sp)
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(value = endOdo, onValueChange = { if (it.matches(Regex("^\\d*(\\.\\d?)?$"))) endOdo = it }, label = { Text("Ending Odometer KM") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
-                    Spacer(Modifier.height(8.dp))
-                    if (endPhoto != null) Image(bitmap = endPhoto!!.asImageBitmap(), contentDescription = "End", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(8.dp)))
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedButton(onClick = { endCam.launch(null) }, modifier = Modifier.fillMaxWidth()) { Text(if (endPhoto != null) "Retake Photo" else "Capture Ending GPS Photo") }
-                }
-            },
-            confirmButton = {
-                Button(onClick = { if (endOdo.isNotBlank() && endPhoto != null) onEndShift(endOdo, endPhoto!!, endLat, endLng, endAddr) }, enabled = endOdo.isNotBlank() && endPhoto != null) {
-                    Text("Close Shift & Lock", color = Color.Black)
-                }
-            },
-            dismissButton = { TextButton(onClick = { showEndDialog = false }) { Text("Cancel") } }
-        )
-    }
-}
+fun PheonixAppRoot(onStartShiftGps: () -> Unit,
