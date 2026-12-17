@@ -97,7 +97,16 @@ data class DailyExecutiveReport(
     val routeDay: String,
     val startOdo: Double,
     val endOdo: Double?,
-    val visits: List<VisitRecord> = emptyList()
+    val visits: List<VisitRecord> = emptyList(),
+    val pendingShops: List<PjpShop> = emptyList(),
+    val endLat: Double? = null,
+    val endLng: Double? = null,
+    val endAddress: String = "",
+    val endTime: String = "",
+    val lastLat: Double? = null,
+    val lastLng: Double? = null,
+    val lastAddress: String = "",
+    val lastUpdatedTime: String = ""
 ) {
     val travelledKm: Double
         get() = if (endOdo != null && endOdo >= startOdo) {
@@ -321,7 +330,6 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
         )
     }
 
-    // History Reports Store (Latest dates auto-sorted descending in UI)
     val dailyReports = remember {
         mutableStateListOf(
             DailyExecutiveReport(
@@ -335,7 +343,15 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
                     VisitRecord(1, "S.L.N.C. Metal Shop", "09:42 AM", 13.3392, 77.1140, "Tumkur Town", "Order collected"),
                     VisitRecord(2, "K.S. Nagamanikya", "10:55 AM", 13.0258, 77.0247, "Kunigal", "Payment follow-up"),
                     VisitRecord(3, "Jai Maruthi Agro", "12:18 PM", 12.9800, 77.0100, "Kunigal Main", "New display discussed")
-                )
+                ),
+                endLat = 13.3350,
+                endLng = 77.1100,
+                endAddress = "Tumkur Home",
+                endTime = "06:15 PM",
+                lastLat = 13.3350,
+                lastLng = 77.1100,
+                lastAddress = "Tumkur Home",
+                lastUpdatedTime = "06:15 PM"
             ),
             DailyExecutiveReport(
                 date = "16.12.2026",
@@ -347,7 +363,15 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
                 visits = listOf(
                     VisitRecord(1, "Sri Vinayaka Hardware", "09:30 AM", 13.1363, 78.1292, "Kolar Town", "Stock checked"),
                     VisitRecord(2, "Balaji Electricals", "11:10 AM", 13.1710, 78.1800, "Bangarapet Rd", "Pending payment")
-                )
+                ),
+                endLat = 13.1300,
+                endLng = 78.1250,
+                endAddress = "Kolar Town",
+                endTime = "06:00 PM",
+                lastLat = 13.1300,
+                lastLng = 78.1250,
+                lastAddress = "Kolar Town",
+                lastUpdatedTime = "06:00 PM"
             )
         )
     }
@@ -388,11 +412,16 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
             !startOdoSubmitted -> CompulsoryOdometerScreen(
                 title = "Starting Odometer (Compulsory)",
                 subtitle = "Enter exact decimal reading (e.g. 19450.3) and click real odometer photo",
-                onConfirm = { reading, _ ->
+                onConfirm = { reading, _, lat, lng, addr ->
                     startOdoValue = reading
                     startOdoSubmitted = true
                     val today = todayDateString()
                     val odoDouble = reading.toDoubleOrNull() ?: 0.0
+                    val nowTime = currentTimeString()
+                    val todayPending = currentExec?.pjpShops?.filter {
+                        it.visitDay.equals(currentExec.routeDay, ignoreCase = true)
+                    } ?: emptyList()
+
                     val existingIdx = dailyReports.indexOfFirst {
                         it.date == today && it.executiveName.equals(loggedInUser, ignoreCase = true)
                     }
@@ -405,8 +434,20 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
                                 district = currentExec?.district ?: "Karnataka",
                                 routeDay = currentExec?.routeDay ?: "Thursday-2",
                                 startOdo = odoDouble,
-                                endOdo = null
+                                endOdo = null,
+                                pendingShops = todayPending,
+                                lastLat = lat,
+                                lastLng = lng,
+                                lastAddress = addr,
+                                lastUpdatedTime = nowTime
                             )
+                        )
+                    } else {
+                        dailyReports[existingIdx] = dailyReports[existingIdx].copy(
+                            lastLat = lat,
+                            lastLng = lng,
+                            lastAddress = addr,
+                            lastUpdatedTime = nowTime
                         )
                     }
                 }
@@ -451,17 +492,36 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
                             description = desc,
                             photo = stampedPhoto
                         )
-                        dailyReports[rIdx] = report.copy(visits = report.visits + newVisit)
+                        val remainingPending = report.pendingShops.filterNot { it.id == shopId }
+                        dailyReports[rIdx] = report.copy(
+                            visits = report.visits + newVisit,
+                            pendingShops = remainingPending,
+                            lastLat = lat,
+                            lastLng = lng,
+                            lastAddress = address,
+                            lastUpdatedTime = time
+                        )
                     }
                 },
-                onEndShift = { endOdoStr ->
+                onEndShift = { endOdoStr, endLat, endLng, endAddr ->
                     val endVal = endOdoStr.toDoubleOrNull()
+                    val endTime = currentTimeString()
                     val today = todayDateString()
                     val rIdx = dailyReports.indexOfFirst {
                         it.date == today && it.executiveName.equals(loggedInUser, ignoreCase = true)
                     }
                     if (rIdx >= 0 && endVal != null) {
-                        dailyReports[rIdx] = dailyReports[rIdx].copy(endOdo = endVal)
+                        dailyReports[rIdx] = dailyReports[rIdx].copy(
+                            endOdo = endVal,
+                            endLat = endLat,
+                            endLng = endLng,
+                            endAddress = endAddr,
+                            endTime = endTime,
+                            lastLat = endLat,
+                            lastLng = endLng,
+                            lastAddress = endAddr,
+                            lastUpdatedTime = endTime
+                        )
                     }
                     val idx = executives.indexOfFirst { it.name.equals(loggedInUser, ignoreCase = true) }
                     if (idx >= 0) {
@@ -559,40 +619,40 @@ fun AdminScaffoldScreen(
     onChangeExecPassword: (String, String) -> Unit,
     onLogout: () -> Unit
 ) {
-    // 0 = Left (Empty), 1 = Center (Admin Panel), 2 = Right (History)
+    // 0 = Left (Live Info), 1 = Center (Admin Panel), 2 = Right (History)
     var selectedTab by remember { mutableStateOf(1) }
 
     Scaffold(
         containerColor = Color(0xFF0B0F17),
         bottomBar = {
             NavigationBar(containerColor = Color(0xFF111827)) {
-                // Left side intentionally blank for future use
+                // Left: Live Info (Today's logged-in executives only)
                 NavigationBarItem(
-                    selected = false,
-                    onClick = { },
-                    icon = { Spacer(Modifier.size(20.dp)) },
-                    label = { Text("") },
-                    enabled = false
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Text("🟢", fontSize = 16.sp) },
+                    label = { Text("Live Info", color = if (selectedTab == 0) Color(0xFFF59E0B) else Color.Gray, fontSize = 12.sp) }
                 )
                 // Center: Admin Panel
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     icon = { Text("⚙️", fontSize = 18.sp) },
-                    label = { Text("Admin", color = if (selectedTab == 1) Color(0xFFF59E0B) else Color.Gray) }
+                    label = { Text("Admin", color = if (selectedTab == 1) Color(0xFFF59E0B) else Color.Gray, fontSize = 12.sp) }
                 )
                 // Right: History
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = { Text("🗺️", fontSize = 18.sp) },
-                    label = { Text("History", color = if (selectedTab == 2) Color(0xFFF59E0B) else Color.Gray) }
+                    label = { Text("History", color = if (selectedTab == 2) Color(0xFFF59E0B) else Color.Gray, fontSize = 12.sp) }
                 )
             }
         }
     ) { paddingValues ->
         Box(modifier = Modifier.fillMaxSize().padding(paddingValues)) {
             when (selectedTab) {
+                0 -> AdminLiveInfoScreen(dailyReports = dailyReports)
                 1 -> ManagerTeamControlScreen(
                     executives = executives,
                     adminPassword = adminPassword,
@@ -601,6 +661,81 @@ fun AdminScaffoldScreen(
                     onLogout = onLogout
                 )
                 2 -> AdminHistoryScreen(dailyReports = dailyReports)
+            }
+        }
+    }
+}
+
+@Composable
+fun AdminLiveInfoScreen(dailyReports: List<DailyExecutiveReport>) {
+    val today = todayDateString()
+    val todayReports = dailyReports.filter { it.date == today }
+    var selectedReport by remember { mutableStateOf<DailyExecutiveReport?>(null) }
+
+    if (selectedReport != null) {
+        VisualRouteMapReportScreen(
+            report = selectedReport!!,
+            onBack = { selectedReport = null }
+        )
+    } else {
+        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            Text("Live Info • Today ($today)", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFF10B981))
+            Text("Only executives who logged in today appear here", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            Spacer(Modifier.height(14.dp))
+
+            if (todayReports.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        "No executive has logged in today yet.",
+                        color = Color.Gray,
+                        fontSize = 14.sp
+                    )
+                }
+            } else {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(todayReports) { report ->
+                        val isEnded = report.endOdo != null
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth().clickable { selectedReport = report }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(16.dp).fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isEnded) Color(0xFFEF4444) else Color(0xFF10B981))
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(report.executiveName, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 16.sp)
+                                    Text(
+                                        "${report.district} • ${report.visits.size} visited • ${report.pendingShops.size} pending",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                    if (report.lastAddress.isNotBlank()) {
+                                        Text(
+                                            "Last seen: ${report.lastAddress} (${report.lastUpdatedTime})",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF38BDF8)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (isEnded) "${report.travelledKm} km\nEnded" else "LIVE",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = if (isEnded) Color(0xFFEF4444) else Color(0xFF10B981),
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -619,14 +754,12 @@ fun AdminHistoryScreen(dailyReports: List<DailyExecutiveReport>) {
     }
 
     when {
-        // 3. Visual Map Report Screen (Ready for WhatsApp Screenshot)
         selectedReport != null -> {
             VisualRouteMapReportScreen(
                 report = selectedReport!!,
                 onBack = { selectedReport = null }
             )
         }
-        // 2. Executives List for Selected Date + Auto-Calculated KM
         selectedDate != null -> {
             val reportsForDate = dailyReports.filter { it.date == selectedDate }
             Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -671,7 +804,6 @@ fun AdminHistoryScreen(dailyReports: List<DailyExecutiveReport>) {
                 }
             }
         }
-        // 1. Dates List (Descending Order)
         else -> {
             Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                 Text("Report History", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B))
@@ -708,12 +840,18 @@ fun AdminHistoryScreen(dailyReports: List<DailyExecutiveReport>) {
 
 @Composable
 fun VisualRouteMapReportScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
-    val totalGpsKm = remember(report.visits.size) {
+    val totalGpsKm = remember(report.visits.size, report.endLat, report.endLng) {
         var sum = 0.0
         for (i in 1 until report.visits.size) {
             sum += haversineKm(
                 report.visits[i - 1].lat, report.visits[i - 1].lng,
                 report.visits[i].lat, report.visits[i].lng
+            )
+        }
+        if (report.visits.isNotEmpty() && report.endLat != null && report.endLng != null) {
+            sum += haversineKm(
+                report.visits.last().lat, report.visits.last().lng,
+                report.endLat, report.endLng
             )
         }
         ((sum) * 10.0).roundToInt() / 10.0
@@ -743,9 +881,9 @@ fun VisualRouteMapReportScreen(report: DailyExecutiveReport, onBack: () -> Unit)
             TextButton(onClick = onBack) { Text("Back", color = Color(0xFFF59E0B)) }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        // KPI Bar (ODO vs GPS)
+        // KPI Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -766,23 +904,30 @@ fun VisualRouteMapReportScreen(report: DailyExecutiveReport, onBack: () -> Unit)
                 Text("$totalGpsKm km", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
             }
             Column(horizontalAlignment = Alignment.End) {
-                Text("STOPS", fontSize = 10.sp, color = Color(0xFF94A3B8))
-                Text("${report.visits.size}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF10B981))
+                Text("GREEN / GREY", fontSize = 10.sp, color = Color(0xFF94A3B8))
+                Text("${report.visits.size} / ${report.pendingShops.size}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF10B981))
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
-        // Dark-Mode Visual Route Map Canvas
+        // Dark-Mode Visual Route Map Canvas (Green = Visited, Red = End Point)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(260.dp)
+                .height(230.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF0E1626))
                 .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
         ) {
-            if (report.visits.isEmpty()) {
+            val allCoords = buildList {
+                report.visits.forEach { add(Pair(it.lat, it.lng)) }
+                if (report.endLat != null && report.endLng != null) {
+                    add(Pair(report.endLat, report.endLng))
+                }
+            }
+
+            if (allCoords.isEmpty()) {
                 Text(
                     "No GPS visits logged yet",
                     color = Color.Gray,
@@ -790,8 +935,8 @@ fun VisualRouteMapReportScreen(report: DailyExecutiveReport, onBack: () -> Unit)
                 )
             } else {
                 ComposeCanvas(modifier = Modifier.fillMaxSize().padding(28.dp)) {
-                    val lats = report.visits.map { it.lat }
-                    val lngs = report.visits.map { it.lng }
+                    val lats = allCoords.map { it.first }
+                    val lngs = allCoords.map { it.second }
                     val minLat = lats.minOrNull() ?: 0.0
                     val maxLat = lats.maxOrNull() ?: 1.0
                     val minLng = lngs.minOrNull() ?: 0.0
@@ -799,9 +944,9 @@ fun VisualRouteMapReportScreen(report: DailyExecutiveReport, onBack: () -> Unit)
                     val latRange = (maxLat - minLat).takeIf { it > 0.0001 } ?: 0.01
                     val lngRange = (maxLng - minLng).takeIf { it > 0.0001 } ?: 0.01
 
-                    val points = report.visits.map { v ->
-                        val x = (((v.lng - minLng) / lngRange) * size.width).toFloat()
-                        val y = (size.height - (((v.lat - minLat) / latRange) * size.height)).toFloat()
+                    val points = allCoords.map { (la, ln) ->
+                        val x = (((ln - minLng) / lngRange) * size.width).toFloat()
+                        val y = (size.height - (((la - minLat) / latRange) * size.height)).toFloat()
                         Offset(x, y)
                     }
 
@@ -815,18 +960,32 @@ fun VisualRouteMapReportScreen(report: DailyExecutiveReport, onBack: () -> Unit)
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f)
                         )
                     }
-                    // Pins
-                    points.forEach { pt ->
-                        drawCircle(color = Color(0xFF10B981), radius = 14f, center = pt)
-                        drawCircle(color = Color(0xFF070B12), radius = 6f, center = pt)
+                    // Visited Green Pins
+                    val visitedCount = report.visits.size
+                    points.forEachIndexed { idx, pt ->
+                        val isEndPoint = (report.endLat != null && idx == points.lastIndex && idx >= visitedCount)
+                        val pinColor = if (isEndPoint) Color(0xFFEF4444) else Color(0xFF10B981)
+                        drawCircle(color = pinColor, radius = if (isEndPoint) 16f else 13f, center = pt)
+                        drawCircle(color = Color(0xFF070B12), radius = 5f, center = pt)
                     }
                 }
+            }
+            // Map legend
+            Row(
+                modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
+                    .background(Color(0xCC070B12), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("● Visited", color = Color(0xFF10B981), fontSize = 10.sp)
+                Text("● Pending", color = Color(0xFF64748B), fontSize = 10.sp)
+                Text("● End", color = Color(0xFFEF4444), fontSize = 10.sp)
             }
         }
 
         Spacer(Modifier.height(10.dp))
 
-        // Chronological Stops Breakdown
+        // Chronological List: Green (Visited) + Grey (Pending) + Red (End Point)
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(report.visits.size) { i ->
                 val v = report.visits[i]
@@ -847,6 +1006,46 @@ fun VisualRouteMapReportScreen(report: DailyExecutiveReport, onBack: () -> Unit)
                             Text("${v.time} • ${if (i > 0) "+${segKm} km • " else ""}${v.address}", color = Color(0xFF94A3B8), fontSize = 11.sp)
                             if (v.description.isNotBlank()) {
                                 Text("Note: ${v.description}", color = Color(0xFFF59E0B), fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Grey points for Unvisited / Left behind shops
+            items(report.pendingShops) { pending ->
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
+                    Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier.size(16.dp).clip(CircleShape).background(Color(0xFF64748B))
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(pending.shopName, color = Color(0xFF94A3B8), fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                            Text("Pending / Not Visited • ${pending.location}", color = Color(0xFF64748B), fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+
+            // Red End Point (Home / Ending Odometer)
+            if (report.endLat != null && report.endLng != null) {
+                val endSegKm = if (report.visits.isNotEmpty()) {
+                    haversineKm(report.visits.last().lat, report.visits.last().lng, report.endLat, report.endLng)
+                } else 0.0
+                item {
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF2D1618))) {
+                        Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier.size(26.dp).clip(CircleShape).background(Color(0xFFEF4444)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("E", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("END POINT (Ending Odometer: ${report.endOdo} km)", color = Color(0xFFEF4444), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("${report.endTime} • +${endSegKm} km • ${report.endAddress}", color = Color(0xFFE2E8F0), fontSize = 11.sp)
                             }
                         }
                     }
@@ -1111,11 +1310,14 @@ fun ShiftConsentScreen(executiveName: String, onStartShift: () -> Unit, onLogout
 fun CompulsoryOdometerScreen(
     title: String,
     subtitle: String,
-    onConfirm: (String, Bitmap) -> Unit
+    onConfirm: (String, Bitmap, Double, Double, String) -> Unit
 ) {
     val context = LocalContext.current
     var reading by remember { mutableStateOf("") }
     var capturedBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var capturedLat by remember { mutableStateOf(12.9716) }
+    var capturedLng by remember { mutableStateOf(77.5946) }
+    var capturedAddr by remember { mutableStateOf("Karnataka, India") }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicturePreview()
@@ -1125,6 +1327,9 @@ fun CompulsoryOdometerScreen(
             val lat = loc?.latitude ?: 12.9716
             val lng = loc?.longitude ?: 77.5946
             val addr = getAddressFromLatLng(context, lat, lng)
+            capturedLat = lat
+            capturedLng = lng
+            capturedAddr = addr
             capturedBitmap = stampGpsOnBitmap(bitmap, "Starting Odometer", "Odometer", lat, lng, addr)
         }
     }
@@ -1162,7 +1367,7 @@ fun CompulsoryOdometerScreen(
         Button(
             onClick = {
                 if (reading.isNotBlank() && capturedBitmap != null) {
-                    onConfirm(reading, capturedBitmap!!)
+                    onConfirm(reading, capturedBitmap!!, capturedLat, capturedLng, capturedAddr)
                 }
             },
             enabled = reading.isNotBlank() && capturedBitmap != null,
@@ -1178,7 +1383,7 @@ fun ExecutivePjpWorkflowScreen(
     executive: ExecutiveMember,
     startOdometer: String,
     onVisitComplete: (Int, Bitmap, Double, Double, String, String, String) -> Unit,
-    onEndShift: (String) -> Unit
+    onEndShift: (String, Double, Double, String) -> Unit
 ) {
     val context = LocalContext.current
     var showPjpList by remember { mutableStateOf(true) }
@@ -1186,8 +1391,10 @@ fun ExecutivePjpWorkflowScreen(
     var showEndDialog by remember { mutableStateOf(false) }
     var endOdo by remember { mutableStateOf("") }
     var endPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var endLat by remember { mutableStateOf(12.9716) }
+    var endLng by remember { mutableStateOf(77.5946) }
+    var endAddr by remember { mutableStateOf("Karnataka, India") }
 
-    // For photo + description workflow
     var activeShopForCamera by remember { mutableStateOf<PjpShop?>(null) }
     var pendingStampedPhoto by remember { mutableStateOf<Bitmap?>(null) }
     var pendingLat by remember { mutableStateOf(12.9716) }
@@ -1221,6 +1428,9 @@ fun ExecutivePjpWorkflowScreen(
             val lat = loc?.latitude ?: 12.9716
             val lng = loc?.longitude ?: 77.5946
             val addr = getAddressFromLatLng(context, lat, lng)
+            endLat = lat
+            endLng = lng
+            endAddr = addr
             endPhoto = stampGpsOnBitmap(bitmap, "Ending Odometer", executive.name, lat, lng, addr)
         }
     }
@@ -1319,7 +1529,6 @@ fun ExecutivePjpWorkflowScreen(
         }
     }
 
-    // Description Popup right after GPS Photo capture
     if (pendingStampedPhoto != null && activeShopForCamera != null) {
         AlertDialog(
             onDismissRequest = { pendingStampedPhoto = null; activeShopForCamera = null },
@@ -1397,7 +1606,7 @@ fun ExecutivePjpWorkflowScreen(
             },
             confirmButton = {
                 Button(
-                    onClick = { if (endOdo.isNotBlank() && endPhoto != null) onEndShift(endOdo) },
+                    onClick = { if (endOdo.isNotBlank() && endPhoto != null) onEndShift(endOdo, endLat, endLng, endAddr) },
                     enabled = endOdo.isNotBlank() && endPhoto != null
                 ) {
                     Text("Close Shift & Lock Report", color = Color.Black)
