@@ -5,7 +5,6 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -60,12 +59,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
     var loggedInUser by remember { mutableStateOf<String?>(null) }
-    var userRole by remember { mutableStateOf("EXECUTIVE") } // ADMIN or EXECUTIVE
+    var userRole by remember { mutableStateOf("EXECUTIVE") }
     var shiftStarted by remember { mutableStateOf(false) }
     var startOdoSubmitted by remember { mutableStateOf(false) }
     var startOdoValue by remember { mutableStateOf("") }
 
-    // Pre-loaded 13 active + 4 newer executives (editable directly inside the app by Manager/Admin)
     val executives = remember {
         mutableStateListOf(
             ExecutiveMember(1, "Ashok Kumar", "Tumkur", "ACTIVE_PJP"),
@@ -274,7 +272,7 @@ fun CompulsoryOdometerScreen(title: String, subtitle: String, onConfirm: (String
             value = reading,
             onValueChange = { input ->
                 // Preserve exact decimal digit (e.g. 19450.3) and reject invalid characters
-                if (input.matches(Regex("^\d*(\.\d?)?$"))) reading = input
+                if (input.matches(Regex("^\\d*(\\.\\d?)?$"))) reading = input
             },
             label = { Text("Odometer KM (e.g. 19450.3)") },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -327,7 +325,7 @@ fun ExecutivePjpWorkflowScreen(executiveName: String, startOdometer: String, onE
             text = {
                 OutlinedTextField(
                     value = endOdo,
-                    onValueChange = { if (it.matches(Regex("^\d*(\.\d?)?$"))) endOdo = it },
+                    onValueChange = { if (it.matches(Regex("^\\d*(\\.\\d?)?$"))) endOdo = it },
                     label = { Text("Ending Odometer KM (e.g. 19512.8)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
                 )
