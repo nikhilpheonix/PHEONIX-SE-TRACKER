@@ -1,7 +1,9 @@
 package com.pheonixpoly.setracker
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -23,6 +25,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -35,7 +40,9 @@ data class PjpShop(
     val id: Int,
     val shopName: String,
     val location: String,
-    val status: String = "PENDING" // PENDING, VISITED (Green), MISSED (Red)
+    val visitDay: String = "Thursday-2",
+    val status: String = "PENDING", // PENDING, VISITED (Green), MISSED (Red)
+    val photoBitmap: Bitmap? = null
 )
 
 data class ExecutiveMember(
@@ -48,6 +55,49 @@ data class ExecutiveMember(
     val active: Boolean = true,
     val pjpShops: List<PjpShop> = emptyList()
 )
+
+fun parseExcelPjp(rawText: String, defaultDistrict: String, defaultDay: String): List<PjpShop> {
+    val result = mutableListOf<PjpShop>()
+    var counter = 1
+    rawText.lines().forEach { line ->
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return@forEach
+        if (trimmed.contains("COMPANY NAME", ignoreCase = true) ||
+            trimmed.contains("SL NO", ignoreCase = true)
+        ) return@forEach
+
+        if (trimmed.contains("\t")) {
+            val cols = trimmed.split("\t").map { it.trim() }
+            val shopName: String
+            val taluk: String
+            val visitDay: String
+            if (cols.size >= 7) {
+                shopName = cols[4]
+                taluk = cols[5].ifBlank { cols[2].ifBlank { defaultDistrict } }
+                visitDay = cols[6].ifBlank { defaultDay }
+            } else if (cols.size >= 3) {
+                shopName = cols[0]
+                taluk = cols[1].ifBlank { defaultDistrict }
+                visitDay = cols[2].ifBlank { defaultDay }
+            } else {
+                shopName = cols[0]
+                taluk = cols.getOrNull(1)?.ifBlank { defaultDistrict } ?: defaultDistrict
+                visitDay = defaultDay
+            }
+            if (shopName.isNotBlank() && !shopName.equals("#N/A", ignoreCase = true)) {
+                result.add(PjpShop(counter++, shopName, taluk, visitDay))
+            }
+        } else {
+            val parts = trimmed.split(",", limit = 2)
+            val shopName = parts[0].trim()
+            val taluk = parts.getOrNull(1)?.trim()?.ifBlank { defaultDistrict } ?: defaultDistrict
+            if (shopName.isNotBlank() && !shopName.equals("#N/A", ignoreCase = true)) {
+                result.add(PjpShop(counter++, shopName, taluk, defaultDay))
+            }
+        }
+    }
+    return result
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,49 +136,37 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("pheonix_passwords", Context.MODE_PRIVATE) }
+
+    var adminPassword by remember {
+        mutableStateOf(prefs.getString("ADMIN_PASS", "admin123") ?: "admin123")
+    }
     var loggedInUser by remember { mutableStateOf<String?>(null) }
     var userRole by remember { mutableStateOf("EXECUTIVE") }
     var shiftStarted by remember { mutableStateOf(false) }
     var startOdoSubmitted by remember { mutableStateOf(false) }
     var startOdoValue by remember { mutableStateOf("") }
 
+    fun getSavedPass(name: String, fallback: String): String {
+        return prefs.getString("PASS_${name.lowercase()}", fallback) ?: fallback
+    }
+
     val executives = remember {
         mutableStateListOf(
-            ExecutiveMember(
-                1, "Ashok Kumar", "ashok123", "Tumkur", "ACTIVE_PJP", "Thursday-2", true,
-                listOf(
-                    PjpShop(1, "Sree Shakthi Enterprises", "Sira Town"),
-                    PjpShop(2, "Sri Vinayaka Hardware", "Kallambella"),
-                    PjpShop(3, "Balaji Traders", "Tumkur Main")
-                )
-            ),
-            ExecutiveMember(
-                2, "Guru", "guru123", "Dharwad", "ACTIVE_PJP", "Thursday-2", true,
-                listOf(
-                    PjpShop(1, "Saraswathi Enterprises", "Hubballi"),
-                    PjpShop(2, "Subash Enterprises", "Dharwad Cross"),
-                    PjpShop(3, "Pandurang Metal Shop", "Kundagol")
-                )
-            ),
-            ExecutiveMember(
-                3, "Madhusudhan", "madhu123", "Tumkur", "ACTIVE_PJP", "Thursday-2", true,
-                listOf(
-                    PjpShop(1, "Hanuman Traders", "Kunigal"),
-                    PjpShop(2, "Sri Lakshmi Pipes", "Huliyurdurga"),
-                    PjpShop(3, "Maruthi Hardware", "Madduru"),
-                    PjpShop(4, "Kaveri Polymers", "Ramanagara")
-                )
-            ),
-            ExecutiveMember(4, "Mallikarjun", "malli123", "Belgavi", "ACTIVE_PJP"),
-            ExecutiveMember(5, "Maltesh", "maltesh123", "Dharwad", "ACTIVE_PJP"),
-            ExecutiveMember(6, "Manjunath", "manju123", "Mysore", "ACTIVE_PJP"),
-            ExecutiveMember(7, "Nanjundswamy", "nanj123", "Mandya", "ACTIVE_PJP"),
-            ExecutiveMember(8, "Prajwal", "prajwal123", "Chikkaballapur", "ACTIVE_PJP"),
-            ExecutiveMember(9, "Ranjan", "ranjan123", "Bangalore Rural", "ACTIVE_PJP"),
-            ExecutiveMember(10, "Santhosh", "santhosh123", "Kolar", "ACTIVE_PJP"),
-            ExecutiveMember(11, "Ullas", "ullas123", "Dakshina Kannada", "ACTIVE_PJP"),
-            ExecutiveMember(12, "Vikas", "vikas123", "Hassan", "ACTIVE_PJP"),
-            ExecutiveMember(13, "Wali", "wali123", "Bagalkot", "ACTIVE_PJP")
+            ExecutiveMember(1, "Ashok Kumar", getSavedPass("Ashok Kumar", "ashok123"), "Tumkur", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(2, "Guru", getSavedPass("Guru", "guru123"), "Dharwad", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(3, "Madhusudhan", getSavedPass("Madhusudhan", "madhu123"), "Tumkur", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(4, "Mallikarjun", getSavedPass("Mallikarjun", "malli123"), "Belgavi", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(5, "Maltesh", getSavedPass("Maltesh", "maltesh123"), "Dharwad", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(6, "Manjunath", getSavedPass("Manjunath", "manju123"), "Mysore", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(7, "Nanjundswamy", getSavedPass("Nanjundswamy", "nanj123"), "Mandya", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(8, "Prajwal", getSavedPass("Prajwal", "prajwal123"), "Chikkaballapur", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(9, "Ranjan", getSavedPass("Ranjan", "ranjan123"), "Bangalore Rural", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(10, "Santhosh", getSavedPass("Santhosh", "santhosh123"), "Kolar", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(11, "Ullas", getSavedPass("Ullas", "ullas123"), "Dakshina Kannada", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(12, "Vikas", getSavedPass("Vikas", "vikas123"), "Hassan", "ACTIVE_PJP", "Thursday-2"),
+            ExecutiveMember(13, "Wali", getSavedPass("Wali", "wali123"), "Bagalkot", "ACTIVE_PJP", "Thursday-2")
         )
     }
 
@@ -138,6 +176,7 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
         when {
             loggedInUser == null -> LoginScreen(
                 executives = executives,
+                adminPassword = adminPassword,
                 onLogin = { username, isAdmin ->
                     loggedInUser = username
                     userRole = if (isAdmin) "ADMIN" else "EXECUTIVE"
@@ -145,6 +184,14 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
             )
             userRole == "ADMIN" -> ManagerTeamControlScreen(
                 executives = executives,
+                adminPassword = adminPassword,
+                onChangeAdminPassword = { newPass ->
+                    adminPassword = newPass
+                    prefs.edit().putString("ADMIN_PASS", newPass).apply()
+                },
+                onChangeExecPassword = { execName, newPass ->
+                    prefs.edit().putString("PASS_${execName.lowercase()}", newPass).apply()
+                },
                 onLogout = { loggedInUser = null }
             )
             !shiftStarted -> ShiftConsentScreen(
@@ -157,8 +204,8 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
             )
             !startOdoSubmitted -> CompulsoryOdometerScreen(
                 title = "Starting Odometer (Compulsory)",
-                subtitle = "Enter exact decimal reading (e.g. 19450.3) and capture odometer photo",
-                onConfirm = { reading ->
+                subtitle = "Enter exact decimal reading (e.g. 19450.3) and click real odometer photo",
+                onConfirm = { reading, _ ->
                     startOdoValue = reading
                     startOdoSubmitted = true
                 }
@@ -166,12 +213,12 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
             else -> ExecutivePjpWorkflowScreen(
                 executive = currentExec ?: ExecutiveMember(0, loggedInUser!!, "", "Karnataka", "ACTIVE_PJP"),
                 startOdometer = startOdoValue,
-                onUpdateShopStatus = { shopId, newStatus ->
+                onVisitWithPhoto = { shopId, photo ->
                     val idx = executives.indexOfFirst { it.name.equals(loggedInUser, ignoreCase = true) }
                     if (idx >= 0) {
                         val exec = executives[idx]
                         val updatedShops = exec.pjpShops.map {
-                            if (it.id == shopId) it.copy(status = newStatus) else it
+                            if (it.id == shopId) it.copy(status = "VISITED", photoBitmap = photo) else it
                         }
                         executives[idx] = exec.copy(pjpShops = updatedShops)
                     }
@@ -196,7 +243,11 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
 }
 
 @Composable
-fun LoginScreen(executives: List<ExecutiveMember>, onLogin: (String, Boolean) -> Unit) {
+fun LoginScreen(
+    executives: List<ExecutiveMember>,
+    adminPassword: String,
+    onLogin: (String, Boolean) -> Unit
+) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -219,7 +270,7 @@ fun LoginScreen(executives: List<ExecutiveMember>, onLogin: (String, Boolean) ->
         OutlinedTextField(
             value = username,
             onValueChange = { username = it; errorMsg = null },
-            label = { Text("Username (e.g. Guru or nikhil)") },
+            label = { Text("Username") },
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(12.dp))
@@ -239,7 +290,7 @@ fun LoginScreen(executives: List<ExecutiveMember>, onLogin: (String, Boolean) ->
             onClick = {
                 val cleanUser = username.trim()
                 val cleanPass = password.trim()
-                if ((cleanUser.equals("nikhil", true) || cleanUser.equals("shravan", true)) && cleanPass == "admin123") {
+                if ((cleanUser.equals("nikhil", true) || cleanUser.equals("shravan", true)) && cleanPass == adminPassword) {
                     onLogin(cleanUser, true)
                 } else {
                     val matched = executives.find {
@@ -261,20 +312,30 @@ fun LoginScreen(executives: List<ExecutiveMember>, onLogin: (String, Boolean) ->
 }
 
 @Composable
-fun ManagerTeamControlScreen(executives: MutableList<ExecutiveMember>, onLogout: () -> Unit) {
+fun ManagerTeamControlScreen(
+    executives: MutableList<ExecutiveMember>,
+    adminPassword: String,
+    onChangeAdminPassword: (String) -> Unit,
+    onChangeExecPassword: (String, String) -> Unit,
+    onLogout: () -> Unit
+) {
     var newName by remember { mutableStateOf("") }
     var newPass by remember { mutableStateOf("") }
     var newDistrict by remember { mutableStateOf("") }
     var selectedExecForPjp by remember { mutableStateOf<ExecutiveMember?>(null) }
+    var selectedExecForPass by remember { mutableStateOf<ExecutiveMember?>(null) }
+    var showAdminPassDialog by remember { mutableStateOf(false) }
+    var passInput by remember { mutableStateOf("") }
     var routeDayInput by remember { mutableStateOf("Thursday-2") }
     var shopsTextInput by remember { mutableStateOf("") }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text("Admin Team & PJP Folders", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B), modifier = Modifier.weight(1f))
+            Text("Admin Control Panel", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B), modifier = Modifier.weight(1f))
+            TextButton(onClick = { passInput = adminPassword; showAdminPassDialog = true }) { Text("Admin Pass", fontSize = 12.sp) }
             TextButton(onClick = onLogout) { Text("Logout") }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
@@ -283,13 +344,14 @@ fun ManagerTeamControlScreen(executives: MutableList<ExecutiveMember>, onLogout:
                 OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("Full Name") }, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = newPass, onValueChange = { newPass = it }, label = { Text("Password") }, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = newPass, onValueChange = { newPass = it }, label = { Text("Custom Password") }, modifier = Modifier.weight(1f))
                     OutlinedTextField(value = newDistrict, onValueChange = { newDistrict = it }, label = { Text("District") }, modifier = Modifier.weight(1f))
                 }
                 Spacer(Modifier.height(8.dp))
                 Button(
                     onClick = {
                         if (newName.isNotBlank() && newPass.isNotBlank()) {
+                            onChangeExecPassword(newName.trim(), newPass.trim())
                             executives.add(
                                 ExecutiveMember(
                                     executives.size + 1,
@@ -329,16 +391,27 @@ fun ManagerTeamControlScreen(executives: MutableList<ExecutiveMember>, onLogout:
                             }
                         }
                         Spacer(Modifier.height(8.dp))
-                        Button(
-                            onClick = {
-                                selectedExecForPjp = exec
-                                routeDayInput = exec.routeDay
-                                shopsTextInput = exec.pjpShops.joinToString("\n") { "${it.shopName}, ${it.location}" }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                            modifier = Modifier.fillMaxWidth().height(38.dp)
-                        ) {
-                            Text("Add / Replace PJP", fontSize = 12.sp, color = Color(0xFFF59E0B))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    selectedExecForPjp = exec
+                                    routeDayInput = exec.routeDay
+                                    shopsTextInput = ""
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
+                                modifier = Modifier.weight(1f).height(38.dp)
+                            ) {
+                                Text("Paste Excel PJP", fontSize = 12.sp, color = Color(0xFFF59E0B))
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    selectedExecForPass = exec
+                                    passInput = exec.password
+                                },
+                                modifier = Modifier.height(38.dp)
+                            ) {
+                                Text("Password", fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -346,24 +419,87 @@ fun ManagerTeamControlScreen(executives: MutableList<ExecutiveMember>, onLogout:
         }
     }
 
+    if (selectedExecForPass != null) {
+        AlertDialog(
+            onDismissRequest = { selectedExecForPass = null },
+            title = { Text("Change Password: ${selectedExecForPass!!.name}") },
+            text = {
+                OutlinedTextField(
+                    value = passInput,
+                    onValueChange = { passInput = it },
+                    label = { Text("New Unique Password") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val clean = passInput.trim()
+                    if (clean.isNotEmpty()) {
+                        val idx = executives.indexOfFirst { it.id == selectedExecForPass!!.id }
+                        if (idx >= 0) executives[idx] = executives[idx].copy(password = clean)
+                        onChangeExecPassword(selectedExecForPass!!.name, clean)
+                    }
+                    selectedExecForPass = null
+                }) {
+                    Text("Save Password", color = Color.Black)
+                }
+            },
+            dismissButton = { TextButton(onClick = { selectedExecForPass = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAdminPassDialog) {
+        AlertDialog(
+            onDismissRequest = { showAdminPassDialog = false },
+            title = { Text("Change Admin Password") },
+            text = {
+                OutlinedTextField(
+                    value = passInput,
+                    onValueChange = { passInput = it },
+                    label = { Text("New Admin Password") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (passInput.trim().isNotEmpty()) onChangeAdminPassword(passInput.trim())
+                    showAdminPassDialog = false
+                }) {
+                    Text("Save", color = Color.Black)
+                }
+            },
+            dismissButton = { TextButton(onClick = { showAdminPassDialog = false }) { Text("Cancel") } }
+        )
+    }
+
     if (selectedExecForPjp != null) {
+        val previewCount = remember(shopsTextInput, routeDayInput) {
+            parseExcelPjp(shopsTextInput, selectedExecForPjp!!.district, routeDayInput).size
+        }
         AlertDialog(
             onDismissRequest = { selectedExecForPjp = null },
-            title = { Text("Add / Replace PJP: ${selectedExecForPjp!!.name}") },
+            title = { Text("Paste Excel PJP: ${selectedExecForPjp!!.name}") },
             text = {
                 Column {
                     OutlinedTextField(
                         value = routeDayInput,
                         onValueChange = { routeDayInput = it },
-                        label = { Text("Route Day (e.g. Thursday-2)") },
+                        label = { Text("Default Route Day (e.g. Thursday-2)") },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = shopsTextInput,
                         onValueChange = { shopsTextInput = it },
-                        label = { Text("1 Shop per line (Name, Town)") },
-                        modifier = Modifier.fillMaxWidth().height(150.dp)
+                        label = { Text("Paste rows from PHNX DEALER DATA") },
+                        placeholder = { Text("Copy rows A–AL from Google Sheets / Excel & paste here...") },
+                        modifier = Modifier.fillMaxWidth().height(160.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Detected $previewCount valid shops ready to save",
+                        fontSize = 12.sp,
+                        color = if (previewCount > 0) Color(0xFF10B981) else Color.Gray
                     )
                 }
             },
@@ -371,13 +507,7 @@ fun ManagerTeamControlScreen(executives: MutableList<ExecutiveMember>, onLogout:
                 Button(onClick = {
                     val idx = executives.indexOfFirst { it.id == selectedExecForPjp!!.id }
                     if (idx >= 0) {
-                        val parsed = shopsTextInput.lines()
-                            .map { it.trim() }
-                            .filter { it.isNotEmpty() }
-                            .mapIndexed { i, line ->
-                                val parts = line.split(",", limit = 2)
-                                PjpShop(i + 1, parts[0].trim(), parts.getOrNull(1)?.trim() ?: selectedExecForPjp!!.district)
-                            }
+                        val parsed = parseExcelPjp(shopsTextInput, selectedExecForPjp!!.district, routeDayInput.trim())
                         executives[idx] = executives[idx].copy(routeDay = routeDayInput.trim(), pjpShops = parsed)
                     }
                     selectedExecForPjp = null
@@ -385,9 +515,7 @@ fun ManagerTeamControlScreen(executives: MutableList<ExecutiveMember>, onLogout:
                     Text("Save PJP", color = Color.Black)
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { selectedExecForPjp = null }) { Text("Cancel") }
-            }
+            dismissButton = { TextButton(onClick = { selectedExecForPjp = null }) { Text("Cancel") } }
         )
     }
 }
@@ -417,7 +545,7 @@ fun ShiftConsentScreen(executiveName: String, onStartShift: () -> Unit, onLogout
         Spacer(Modifier.height(12.dp))
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))) {
             Text(
-                "Location & Camera Notice: GPS route tracking operates ONLY while your working shift is active and stops automatically when you end your shift or log out.",
+                "Location & Camera Notice: GPS route tracking and camera operate ONLY while your working shift is active and stop automatically when you end your shift.",
                 modifier = Modifier.padding(16.dp),
                 color = Color.LightGray,
                 fontSize = 13.sp
@@ -435,9 +563,21 @@ fun ShiftConsentScreen(executiveName: String, onStartShift: () -> Unit, onLogout
 }
 
 @Composable
-fun CompulsoryOdometerScreen(title: String, subtitle: String, onConfirm: (String) -> Unit) {
+fun CompulsoryOdometerScreen(
+    title: String,
+    subtitle: String,
+    onConfirm: (String, Bitmap) -> Unit
+) {
     var reading by remember { mutableStateOf("") }
-    var photoTaken by remember { mutableStateOf(false) }
+    var capturedBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            capturedBitmap = bitmap
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
         Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B))
@@ -453,13 +593,29 @@ fun CompulsoryOdometerScreen(title: String, subtitle: String, onConfirm: (String
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(12.dp))
-        OutlinedButton(onClick = { photoTaken = true }, modifier = Modifier.fillMaxWidth().height(50.dp)) {
-            Text(if (photoTaken) "✓ Odometer Photo Captured" else "Capture Odometer Photo (Camera)")
+        if (capturedBitmap != null) {
+            Image(
+                bitmap = capturedBitmap!!.asImageBitmap(),
+                contentDescription = "Captured Odometer Photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxWidth().height(160.dp).clip(RoundedCornerShape(10.dp))
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        OutlinedButton(
+            onClick = { cameraLauncher.launch(null) },
+            modifier = Modifier.fillMaxWidth().height(50.dp)
+        ) {
+            Text(if (capturedBitmap != null) "Retake Odometer Photo" else "Open Camera & Capture Odometer")
         }
         Spacer(Modifier.height(20.dp))
         Button(
-            onClick = { if (reading.isNotBlank() && photoTaken) onConfirm(reading) },
-            enabled = reading.isNotBlank() && photoTaken,
+            onClick = {
+                if (reading.isNotBlank() && capturedBitmap != null) {
+                    onConfirm(reading, capturedBitmap!!)
+                }
+            },
+            enabled = reading.isNotBlank() && capturedBitmap != null,
             modifier = Modifier.fillMaxWidth().height(54.dp)
         ) {
             Text("SUBMIT & OPEN TODAY'S PJP", color = Color.Black, fontWeight = FontWeight.Bold)
@@ -471,12 +627,30 @@ fun CompulsoryOdometerScreen(title: String, subtitle: String, onConfirm: (String
 fun ExecutivePjpWorkflowScreen(
     executive: ExecutiveMember,
     startOdometer: String,
-    onUpdateShopStatus: (Int, String) -> Unit,
+    onVisitWithPhoto: (Int, Bitmap) -> Unit,
     onEndShift: () -> Unit
 ) {
     var showPjpList by remember { mutableStateOf(false) }
     var showEndDialog by remember { mutableStateOf(false) }
     var endOdo by remember { mutableStateOf("") }
+    var endPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var activeShopIdForCamera by remember { mutableStateOf<Int?>(null) }
+
+    val shopCameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        val shopId = activeShopIdForCamera
+        if (bitmap != null && shopId != null) {
+            onVisitWithPhoto(shopId, bitmap)
+        }
+        activeShopIdForCamera = null
+    }
+
+    val endOdoCameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) endPhoto = bitmap
+    }
 
     val visitedCount = executive.pjpShops.count { it.status == "VISITED" }
     val totalCount = executive.pjpShops.size
@@ -486,7 +660,6 @@ fun ExecutivePjpWorkflowScreen(
         Text("Start ODO: $startOdometer km • Route: ${executive.routeDay}", fontSize = 12.sp, color = Color(0xFF38BDF8))
         Spacer(Modifier.height(14.dp))
 
-        // Rectangular box: Today's PJP
         Card(
             colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
             shape = RoundedCornerShape(10.dp),
@@ -507,27 +680,39 @@ fun ExecutivePjpWorkflowScreen(
             LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(executive.pjpShops) { shop ->
                     val statusColor = when (shop.status) {
-                        "VISITED" -> Color(0xFF10B981) // Green
-                        "MISSED" -> Color(0xFFEF4444)  // Red
-                        else -> Color(0xFF64748B)      // Pending
+                        "VISITED" -> Color(0xFF10B981)
+                        "MISSED" -> Color(0xFFEF4444)
+                        else -> Color(0xFF64748B)
                     }
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)), modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(12.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(12.dp).clip(CircleShape).background(statusColor))
+                            if (shop.photoBitmap != null) {
+                                Image(
+                                    bitmap = shop.photoBitmap.asImageBitmap(),
+                                    contentDescription = "Shop Photo",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(44.dp).clip(RoundedCornerShape(6.dp))
+                                )
+                            } else {
+                                Box(Modifier.size(12.dp).clip(CircleShape).background(statusColor))
+                            }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(shop.shopName, fontWeight = FontWeight.Bold, color = Color.White)
-                                Text(shop.location, fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                Text("${shop.location} • ${shop.visitDay}", fontSize = 12.sp, color = Color(0xFF94A3B8))
                             }
                             if (shop.status == "VISITED") {
                                 Text("✓ Visited", color = Color(0xFF10B981), fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             } else {
                                 Button(
-                                    onClick = { onUpdateShopStatus(shop.id, "VISITED") },
+                                    onClick = {
+                                        activeShopIdForCamera = shop.id
+                                        shopCameraLauncher.launch(null)
+                                    },
                                     modifier = Modifier.height(34.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                                 ) {
-                                    Text("Visit + Photo", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Text("Open Camera", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -551,20 +736,43 @@ fun ExecutivePjpWorkflowScreen(
     if (showEndDialog) {
         AlertDialog(
             onDismissRequest = { showEndDialog = false },
-            title = { Text("Ending Odometer Required") },
+            title = { Text("Ending Odometer & Photo") },
             text = {
-                OutlinedTextField(
-                    value = endOdo,
-                    onValueChange = { if (it.matches(Regex("^\\d*(\\.\\d?)?$"))) endOdo = it },
-                    label = { Text("Ending Odometer KM (e.g. 19512.8)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                )
+                Column {
+                    OutlinedTextField(
+                        value = endOdo,
+                        onValueChange = { if (it.matches(Regex("^\\d*(\\.\\d?)?$"))) endOdo = it },
+                        label = { Text("Ending Odometer KM (e.g. 19512.8)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (endPhoto != null) {
+                        Image(
+                            bitmap = endPhoto!!.asImageBitmap(),
+                            contentDescription = "Ending Odometer Photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().height(120.dp).clip(RoundedCornerShape(8.dp))
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    OutlinedButton(
+                        onClick = { endOdoCameraLauncher.launch(null) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (endPhoto != null) "Retake Ending Photo" else "Capture Ending Odometer Photo")
+                    }
+                }
             },
             confirmButton = {
-                Button(onClick = { if (endOdo.isNotBlank()) onEndShift() }) {
+                Button(
+                    onClick = { if (endOdo.isNotBlank() && endPhoto != null) onEndShift() },
+                    enabled = endOdo.isNotBlank() && endPhoto != null
+                ) {
                     Text("Close Shift & Lock Report", color = Color.Black)
                 }
-            }
+            },
+            dismissButton = { TextButton(onClick = { showEndDialog = false }) { Text("Cancel") } }
         )
     }
 }
