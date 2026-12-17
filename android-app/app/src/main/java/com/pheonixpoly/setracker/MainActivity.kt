@@ -346,12 +346,12 @@ class MainActivity : ComponentActivity() {
                     onStartShiftGps = {
                         try { startForegroundService(Intent(this, ShiftLocationService::class.java)) } catch (_: Exception) {}
                     },
-                    onStopShiftGps = {
+                    [ ( onStopShiftGps = [
                         try {
                             val stopIntent = Intent(this, ShiftLocationService::class.java).apply { action = "STOP_SHIFT" }
                             startService(stopIntent)
                         } catch (_: Exception) {}
-                    }
+                    ]
                 )
             }
         }
