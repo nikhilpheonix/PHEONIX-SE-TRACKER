@@ -7,8 +7,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -53,13 +51,15 @@ import androidx.core.content.ContextCompat
 import com.pheonixpoly.setracker.location.ShiftLocationService
 import org.json.JSONObject
 import org.osmdroid.config.Configuration
-import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -70,6 +70,27 @@ import kotlin.math.*
 
 // Embedded Google Apps Script Web App URL (5 TB Office Drive + Sheet Sync)
 const val APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzYre5EOPcKchVdM2vsQr4_MAmuXdVKIYpvpLuxd3zMQpVGGTQzxzHEPCVr6HVDsO2brA/exec"
+
+// Professional Settled Dark Slate Palette
+private val AppBg = Color(0xFF0B1120)
+private val CardBg = Color(0xFF131D31)
+private val AccentAmber = Color(0xFFF59E0B)
+private val AccentCyan = Color(0xFF22D3EE)
+private val AccentGreen = Color(0xFF10B981)
+private val AccentRed = Color(0xFFEF4444)
+private val MutedText = Color(0xFF94A3B8)
+
+val EsriDarkGrayTileSource = object : OnlineTileSourceBase(
+    "EsriDarkGray", 0, 16, 256, "",
+    arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/")
+) {
+    override fun getTileURLString(pMapTileIndex: Long): String {
+        return baseUrl +
+            MapTileIndex.getZoom(pMapTileIndex) + "/" +
+            MapTileIndex.getY(pMapTileIndex) + "/" +
+            MapTileIndex.getX(pMapTileIndex)
+    }
+}
 
 data class AdminAccount(val username: String, val password: String)
 
@@ -163,37 +184,114 @@ fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double 
     return ((r * c) * 10.0).roundToInt() / 10.0
 }
 
-fun createNeonPinDrawable(context: Context, fillColor: Int, label: String): BitmapDrawable {
-    val size = 76
-    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bmp)
-    val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor; alpha = 95 }
-    canvas.drawCircle(size / 2f, size / 2f, size / 2f - 2f, glowPaint)
-    val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }
-    canvas.drawCircle(size / 2f, size / 2f, size / 2f - 10f, circlePaint)
-    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = android.graphics.Color.rgb(7, 11, 18); style = Paint.Style.STROKE; strokeWidth = 5f
+// Fetch real road-by-road route from OSRM (Free, no API key)
+fun fetchRoadRouteAsync(
+    points: List<GeoPoint>,
+    onResult: (List<GeoPoint>, Double) -> Unit
+) {
+    if (points.size < 2) {
+        onResult(points, 0.0)
+        return
     }
-    canvas.drawCircle(size / 2f, size / 2f, size / 2f - 10f, borderPaint)
-    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = android.graphics.Color.BLACK; textSize = 26f
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); textAlign = Paint.Align.CENTER
+    thread {
+        try {
+            val coordsStr = points.joinToString(";") {
+                String.format(Locale.US, "%.6f,%.6f", it.longitude, it.latitude)
+            }
+            val urlStr = "https://router.project-osrm.org/route/v1/driving/$coordsStr?overview=full&geometries=geojson"
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 7000
+                readTimeout = 7000
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+
+            val json = JSONObject(body)
+            val routes = json.getJSONArray("routes")
+            if (routes.length() > 0) {
+                val routeObj = routes.getJSONObject(0)
+                val distKm = ((routeObj.getDouble("distance") / 1000.0) * 10.0).roundToInt() / 10.0
+                val geomCoords = routeObj.getJSONObject("geometry").getJSONArray("coordinates")
+                val roadPoints = mutableListOf<GeoPoint>()
+                for (i in 0 until geomCoords.length()) {
+                    val pair = geomCoords.getJSONArray(i)
+                    roadPoints.add(GeoPoint(pair.getDouble(1), pair.getDouble(0)))
+                }
+                onResult(roadPoints, distKm)
+                return@thread
+            }
+        } catch (_: Exception) { }
+
+        // Fallback to straight segments if offline
+        var sum = 0.0
+        for (i in 1 until points.size) {
+            sum += haversineKm(points[i - 1].latitude, points[i - 1].longitude, points[i].latitude, points[i].longitude)
+        }
+        onResult(points, (sum * 10.0).roundToInt() / 10.0)
     }
-    val yPos = size / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
-    canvas.drawText(label, size / 2f, yPos, textPaint)
-    return BitmapDrawable(context.resources, bmp)
 }
 
-fun applyDarkNeonMapFilter(mapView: MapView) {
-    val matrix = ColorMatrix(
-        floatArrayOf(
-            -0.85f, 0f, 0f, 0f, 225f,
-            0f, -0.78f, 0f, 0f, 232f,
-            0f, 0f, -0.65f, 0f, 245f,
-            0f, 0f, 0f, 1f, 0f
-        )
-    )
-    mapView.overlayManager.tilesOverlay.setColorFilter(ColorMatrixColorFilter(matrix))
+// Custom Pin + Dark Label Callout rendered cleanly directly on the map
+fun createLabeledPinDrawable(
+    context: Context,
+    fillColor: Int,
+    badgeText: String,
+    titleLine: String,
+    subLine: String
+): BitmapDrawable {
+    val labelWidth = 310
+    val labelHeight = 76
+    val pinRadius = 22f
+    val totalHeight = (labelHeight + 8 + pinRadius * 2).toInt()
+    val bmp = Bitmap.createBitmap(labelWidth, totalHeight, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+
+    // Floating dark pill label above pin
+    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.argb(230, 11, 17, 32)
+        style = Paint.Style.FILL
+    }
+    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = fillColor
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    val rect = RectF(4f, 4f, (labelWidth - 4).toFloat(), labelHeight.toFloat())
+    canvas.drawRoundRect(rect, 14f, 14f, bgPaint)
+    canvas.drawRoundRect(rect, 14f, 14f, borderPaint)
+
+    val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        textSize = 22f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.rgb(34, 211, 238)
+        textSize = 18f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+    }
+
+    canvas.drawText(titleLine.take(24), 16f, 32f, titlePaint)
+    canvas.drawText(subLine.take(29), 16f, 59f, subPaint)
+
+    // Circular pin below pill
+    val cx = labelWidth / 2f
+    val cy = labelHeight + 8f + pinRadius
+    val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor; alpha = 95 }
+    canvas.drawCircle(cx, cy, pinRadius + 5f, glowPaint)
+    val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }
+    canvas.drawCircle(cx, cy, pinRadius, pinPaint)
+    val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.BLACK
+        textSize = 21f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    val yPos = cy - (badgePaint.descent() + badgePaint.ascent()) / 2f
+    canvas.drawText(badgeText, cx, yPos, badgePaint)
+
+    return BitmapDrawable(context.resources, bmp)
 }
 
 fun syncToGoogleSheetAsync(
@@ -273,7 +371,7 @@ fun stampGpsOnBitmap(
     val canvas = Canvas(finalBitmap)
     canvas.drawBitmap(scaledPhoto, 0f, 0f, null)
 
-    val bgPaint = Paint().apply { color = android.graphics.Color.rgb(7, 11, 18); style = Paint.Style.FILL }
+    val bgPaint = Paint().apply { color = android.graphics.Color.rgb(11, 17, 32); style = Paint.Style.FILL }
     canvas.drawRect(RectF(0f, scaledHeight.toFloat(), targetWidth.toFloat(), (scaledHeight + barHeight).toFloat()), bgPaint)
 
     val linePaint = Paint().apply { color = android.graphics.Color.rgb(34, 211, 238); strokeWidth = 6f }
@@ -335,13 +433,17 @@ fun parseExcelPjp(rawText: String, defaultDistrict: String, defaultDay: String):
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Configuration.getInstance().userAgentValue = "PheonixSETracker/1.0 (Android)"
+        Configuration.getInstance().apply {
+            osmdroidBasePath = cacheDir
+            osmdroidTileCache = File(cacheDir, "tiles")
+            userAgentValue = packageName
+        }
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Color(0xFFF59E0B),
-                    background = Color(0xFF070B12),
-                    surface = Color(0xFF0F172A)
+                    primary = AccentAmber,
+                    background = AppBg,
+                    surface = CardBg
                 )
             ) {
                 PheonixAppRoot(
@@ -363,7 +465,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("pheonix_store_v4", Context.MODE_PRIVATE) }
+    val prefs = remember { context.getSharedPreferences("pheonix_store_v5", Context.MODE_PRIVATE) }
 
     val admins = remember {
         mutableStateListOf(
@@ -431,7 +533,7 @@ fun PheonixAppRoot(onStartShiftGps: () -> Unit, onStopShiftGps: () -> Unit) {
 
     val currentExec = executives.find { it.name.equals(loggedInUser, ignoreCase = true) }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Surface(modifier = Modifier.fillMaxSize(), color = AppBg) {
         when {
             loggedInUser == null -> LoginScreen(admins, executives) { username, isAdmin ->
                 loggedInUser = username; userRole = if (isAdmin) "ADMIN" else "EXECUTIVE"
@@ -531,13 +633,13 @@ fun LoginScreen(admins: List<AdminAccount>, executives: List<ExecutiveMember>, o
     Column(modifier = Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Image(painter = painterResource(id = R.drawable.pheonix_logo), contentDescription = "Logo", modifier = Modifier.size(110.dp).clip(CircleShape))
         Spacer(Modifier.height(16.dp))
-        Text("PHEONIX SE TRACKER", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFFF59E0B))
-        Text("Phoenix Poly Products Pvt. Ltd.", fontSize = 13.sp, color = Color.Gray)
+        Text("PHEONIX SE TRACKER", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = AccentAmber)
+        Text("Phoenix Poly Products Pvt. Ltd.", fontSize = 13.sp, color = MutedText)
         Spacer(Modifier.height(28.dp))
         OutlinedTextField(value = username, onValueChange = { username = it; errorMsg = null }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(value = password, onValueChange = { password = it; errorMsg = null }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-        if (errorMsg != null) { Spacer(Modifier.height(8.dp)); Text(errorMsg!!, color = Color(0xFFEF4444), fontSize = 12.sp) }
+        if (errorMsg != null) { Spacer(Modifier.height(8.dp)); Text(errorMsg!!, color = AccentRed, fontSize = 12.sp) }
         Spacer(Modifier.height(20.dp))
         Button(onClick = {
             val u = username.trim(); val p = password.trim()
@@ -566,12 +668,12 @@ fun AdminScaffoldScreen(
         return
     }
     Scaffold(
-        containerColor = Color(0xFF070B12),
+        containerColor = AppBg,
         bottomBar = {
-            NavigationBar(containerColor = Color(0xFF0F172A)) {
-                NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0 }, icon = { Text("🟢", fontSize = 16.sp) }, label = { Text("Live Info", fontSize = 12.sp, color = if (selectedTab == 0) Color(0xFF22D3EE) else Color.Gray) })
-                NavigationBarItem(selected = selectedTab == 1, onClick = { selectedTab = 1 }, icon = { Text("📋", fontSize = 17.sp) }, label = { Text("PJP", fontSize = 12.sp, color = if (selectedTab == 1) Color(0xFFF59E0B) else Color.Gray) })
-                NavigationBarItem(selected = selectedTab == 2, onClick = { selectedTab = 2 }, icon = { Text("🗺️", fontSize = 17.sp) }, label = { Text("History", fontSize = 12.sp, color = if (selectedTab == 2) Color(0xFF22D3EE) else Color.Gray) })
+            NavigationBar(containerColor = CardBg) {
+                NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0 }, icon = { Text("🟢", fontSize = 16.sp) }, label = { Text("Live Info", fontSize = 12.sp, color = if (selectedTab == 0) AccentCyan else MutedText) })
+                NavigationBarItem(selected = selectedTab == 1, onClick = { selectedTab = 1 }, icon = { Text("📋", fontSize = 17.sp) }, label = { Text("PJP", fontSize = 12.sp, color = if (selectedTab == 1) AccentAmber else MutedText) })
+                NavigationBarItem(selected = selectedTab == 2, onClick = { selectedTab = 2 }, icon = { Text("🗺️", fontSize = 17.sp) }, label = { Text("History", fontSize = 12.sp, color = if (selectedTab == 2) AccentCyan else MutedText) })
             }
         }
     ) { pv ->
@@ -589,8 +691,8 @@ fun AdminScaffoldScreen(
 fun AdminTopHeader(title: String, subtitle: String, onOpenSettings: () -> Unit) {
     Row(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFFF59E0B))
-            Text(subtitle, fontSize = 11.sp, color = Color(0xFF94A3B8))
+            Text(title, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, color = AccentAmber)
+            Text(subtitle, fontSize = 11.sp, color = MutedText)
         }
         IconButton(onClick = onOpenSettings) { Text("⚙️", fontSize = 22.sp) }
     }
@@ -605,17 +707,17 @@ fun AdminSettingsScreen(
     var newAdminUser by remember { mutableStateOf("") }; var newAdminPass by remember { mutableStateOf("") }
     var newExecName by remember { mutableStateOf("") }; var newExecPass by remember { mutableStateOf("") }; var newExecDist by remember { mutableStateOf("") }
 
-    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF070B12)).padding(16.dp)) {
+    Column(modifier = Modifier.fillMaxSize().background(AppBg).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            TextButton(onClick = onBack) { Text("← Back", color = Color(0xFF22D3EE)) }
-            Text("Settings", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B), modifier = Modifier.weight(1f))
-            TextButton(onClick = onLogout) { Text("Logout", color = Color(0xFFEF4444)) }
+            TextButton(onClick = onBack) { Text("← Back", color = AccentCyan) }
+            Text("Settings", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = AccentAmber, modifier = Modifier.weight(1f))
+            TextButton(onClick = onLogout) { Text("Logout", color = AccentRed) }
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
+                Card(colors = CardDefaults.cardColors(containerColor = CardBg)) {
                     Column(Modifier.padding(12.dp)) {
-                        Text("Add / Update Admin", color = Color(0xFF22D3EE), fontWeight = FontWeight.Bold)
+                        Text("Add / Update Admin", color = AccentCyan, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(value = newAdminUser, onValueChange = { newAdminUser = it }, label = { Text("Username") }, modifier = Modifier.weight(1f))
@@ -633,16 +735,16 @@ fun AdminSettingsScreen(
                         admins.forEach { a ->
                             Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("${a.username} (Admin)", color = Color.White, modifier = Modifier.weight(1f), fontSize = 13.sp)
-                                if (admins.size > 1) TextButton(onClick = { admins.remove(a) }) { Text("Remove", color = Color(0xFFEF4444), fontSize = 12.sp) }
+                                if (admins.size > 1) TextButton(onClick = { admins.remove(a) }) { Text("Remove", color = AccentRed, fontSize = 12.sp) }
                             }
                         }
                     }
                 }
             }
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
+                Card(colors = CardDefaults.cardColors(containerColor = CardBg)) {
                     Column(Modifier.padding(12.dp)) {
-                        Text("Add New Sales Executive", color = Color(0xFFF59E0B), fontWeight = FontWeight.Bold)
+                        Text("Add New Sales Executive", color = AccentAmber, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(6.dp))
                         OutlinedTextField(value = newExecName, onValueChange = { newExecName = it }, label = { Text("Full Name") }, modifier = Modifier.fillMaxWidth())
                         Spacer(Modifier.height(6.dp))
@@ -675,23 +777,23 @@ fun AdminLiveInfoScreen(dailyReports: List<DailyExecutiveReport>, onOpenSettings
         NeonVisualRouteMapScreen(selectedReport!!) { selectedReport = null }
     } else {
         Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            AdminTopHeader("LIVE INFO • $today", "Tap executive to open dark neon map & photos", onOpenSettings)
+            AdminTopHeader("LIVE INFO • $today", "Tap executive to open road map audit report", onOpenSettings)
             if (todayReports.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No executive logged in today yet.", color = Color.Gray) }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No executive logged in today yet.", color = MutedText) }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(todayReports) { report ->
                         val isEnded = report.endOdo != null
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), modifier = Modifier.fillMaxWidth().clickable { selectedReport = report }) {
+                        Card(colors = CardDefaults.cardColors(containerColor = CardBg), modifier = Modifier.fillMaxWidth().clickable { selectedReport = report }) {
                             Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(12.dp).clip(CircleShape).background(if (isEnded) Color(0xFFEF4444) else Color(0xFF10B981)))
+                                Box(Modifier.size(12.dp).clip(CircleShape).background(if (isEnded) AccentRed else AccentGreen))
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(report.executiveName, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 16.sp)
-                                    Text("${report.district} • ${report.visits.size} visited • ${report.pendingShops.size} missed", fontSize = 12.sp, color = Color(0xFF94A3B8))
-                                    if (report.lastAddress.isNotBlank()) Text("Now: ${report.lastAddress} (${report.lastUpdatedTime})", fontSize = 11.sp, color = Color(0xFF22D3EE))
+                                    Text("${report.district} • ${report.visits.size} visited • ${report.pendingShops.size} missed", fontSize = 12.sp, color = MutedText)
+                                    if (report.lastAddress.isNotBlank()) Text("Now: ${report.lastAddress} (${report.lastUpdatedTime})", fontSize = 11.sp, color = AccentCyan)
                                 }
-                                Text(if (isEnded) "${report.travelledKm} km" else "LIVE", color = if (isEnded) Color(0xFFEF4444) else Color(0xFF10B981), fontWeight = FontWeight.ExtraBold)
+                                Text(if (isEnded) "${report.travelledKm} km" else "LIVE", color = if (isEnded) AccentRed else AccentGreen, fontWeight = FontWeight.ExtraBold)
                             }
                         }
                     }
@@ -713,17 +815,17 @@ fun AdminHistoryScreen(dailyReports: List<DailyExecutiveReport>, onOpenSettings:
         selectedReport != null -> NeonVisualRouteMapScreen(selectedReport!!) { selectedReport = null }
         selectedDate != null -> {
             Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-                AdminTopHeader("Audit Reports • $selectedDate", "Tap executive for dark neon map & photos", onOpenSettings)
-                TextButton(onClick = { selectedDate = null }) { Text("← Back to Dates", color = Color(0xFF22D3EE)) }
+                AdminTopHeader("Audit Reports • $selectedDate", "Tap executive for full road map report", onOpenSettings)
+                TextButton(onClick = { selectedDate = null }) { Text("← Back to Dates", color = AccentCyan) }
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(dailyReports.filter { it.date == selectedDate }) { report ->
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), modifier = Modifier.fillMaxWidth().clickable { selectedReport = report }) {
+                        Card(colors = CardDefaults.cardColors(containerColor = CardBg), modifier = Modifier.fillMaxWidth().clickable { selectedReport = report }) {
                             Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(report.executiveName, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 16.sp)
-                                    Text("${report.district} • ${report.visits.size} visits", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                    Text("${report.district} • ${report.visits.size} visits", fontSize = 12.sp, color = MutedText)
                                 }
-                                Text(if (report.endOdo != null) "${report.travelledKm} km" else "LIVE", color = Color(0xFFF59E0B), fontWeight = FontWeight.ExtraBold)
+                                Text(if (report.endOdo != null) "${report.travelledKm} km" else "LIVE", color = AccentAmber, fontWeight = FontWeight.ExtraBold)
                             }
                         }
                     }
@@ -736,13 +838,13 @@ fun AdminHistoryScreen(dailyReports: List<DailyExecutiveReport>, onOpenSettings:
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(dates) { dateStr ->
                         val count = dailyReports.count { it.date == dateStr }
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), modifier = Modifier.fillMaxWidth().clickable { selectedDate = dateStr }) {
+                        Card(colors = CardDefaults.cardColors(containerColor = CardBg), modifier = Modifier.fillMaxWidth().clickable { selectedDate = dateStr }) {
                             Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(dateStr, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 16.sp)
-                                    Text("$count executive report(s)", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                    Text("$count executive report(s)", fontSize = 12.sp, color = MutedText)
                                 }
-                                Text("→", color = Color(0xFF22D3EE), fontSize = 18.sp)
+                                Text("→", color = AccentCyan, fontSize = 18.sp)
                             }
                         }
                     }
@@ -759,116 +861,165 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
     var photoModalBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var photoModalSub by remember { mutableStateOf("") }
 
-    val totalGpsKm = remember(report.visits.size, report.endLat, report.endLng) {
-        var sum = 0.0
-        for (i in 1 until report.visits.size) {
-            sum += haversineKm(report.visits[i - 1].lat, report.visits[i - 1].lng, report.visits[i].lat, report.visits[i].lng)
+    var roadPolylinePoints by remember { mutableStateOf<List<GeoPoint>>(emptyList()) }
+    var totalRoadKm by remember { mutableStateOf(0.0) }
+
+    val waypoints = remember(report) {
+        buildList {
+            if (report.startLat != null && report.startLng != null) add(GeoPoint(report.startLat, report.startLng))
+            report.visits.forEach { add(GeoPoint(it.lat, it.lng)) }
+            if (report.endLat != null && report.endLng != null) add(GeoPoint(report.endLat, report.endLng))
         }
-        if (report.visits.isNotEmpty() && report.endLat != null && report.endLng != null) {
-            sum += haversineKm(report.visits.last().lat, report.visits.last().lng, report.endLat, report.endLng)
-        }
-        ((sum) * 10.0).roundToInt() / 10.0
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF060A10)).padding(14.dp)) {
+    LaunchedEffect(waypoints) {
+        if (waypoints.size >= 2) {
+            fetchRoadRouteAsync(waypoints) { pts, distKm ->
+                roadPolylinePoints = pts
+                totalRoadKm = distKm
+            }
+        } else {
+            roadPolylinePoints = waypoints
+            totalRoadKm = 0.0
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(AppBg).padding(12.dp)) {
+        // Screenshot-ready Header
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Image(painter = painterResource(id = R.drawable.pheonix_logo), contentDescription = "Logo", modifier = Modifier.size(44.dp).clip(CircleShape))
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("FIELD ROUTE AUDIT | ${report.executiveName.uppercase()}", fontWeight = FontWeight.ExtraBold, color = Color(0xFFF59E0B), fontSize = 14.sp)
-                Text("${report.district}, Karnataka • ${report.date}", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                Text("FIELD ROUTE AUDIT | ${report.executiveName.uppercase()}", fontWeight = FontWeight.ExtraBold, color = AccentAmber, fontSize = 14.sp)
+                Text("${report.district}, Karnataka • ${report.date}", color = MutedText, fontSize = 11.sp)
             }
-            TextButton(onClick = onBack) { Text("Back", color = Color(0xFF22D3EE)) }
+            TextButton(onClick = onBack) { Text("Back", color = AccentCyan) }
         }
         Spacer(Modifier.height(8.dp))
 
+        // Esri World Dark Gray Map + Real Road Route + Labeled Pins
         Box(
-            modifier = Modifier.fillMaxWidth().height(260.dp).clip(RoundedCornerShape(14.dp))
-                .border(1.5.dp, Color(0xFF22D3EE).copy(alpha = 0.75f), RoundedCornerShape(14.dp))
+            modifier = Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(14.dp))
+                .border(1.5.dp, AccentCyan.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
         ) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     MapView(ctx).apply {
-                        setTileSource(TileSourceFactory.MAPNIK)
-                        applyDarkNeonMapFilter(this)
+                        setTileSource(EsriDarkGrayTileSource)
                         setMultiTouchControls(true)
                         controller.setZoom(13.0)
                     }
                 },
                 update = { mapView ->
                     mapView.overlays.clear()
-                    val routePoints = mutableListOf<GeoPoint>()
-                    if (report.startLat != null && report.startLng != null) {
-                        val sp = GeoPoint(report.startLat, report.startLng)
-                        routePoints.add(sp)
-                        mapView.overlays.add(Marker(mapView).apply {
-                            position = sp; title = "START (${report.startOdo} km)"; snippet = report.startTime
-                            icon = createNeonPinDrawable(context, android.graphics.Color.rgb(245, 158, 11), "S")
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                        })
-                    }
-                    report.visits.forEach { v ->
-                        val vp = GeoPoint(v.lat, v.lng)
-                        routePoints.add(vp)
-                        val pinColor = if (v.isNonPjp) android.graphics.Color.rgb(148, 163, 184) else android.graphics.Color.rgb(16, 185, 129)
-                        mapView.overlays.add(Marker(mapView).apply {
-                            position = vp
-                            title = "${v.stopNumber}. ${v.shopName}${if (v.isNonPjp) " (Non-PJP)" else ""}"
-                            snippet = "${v.time} • ${v.address}"
-                            icon = createNeonPinDrawable(context, pinColor, "${v.stopNumber}")
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                        })
-                    }
-                    if (report.endLat != null && report.endLng != null) {
-                        val ep = GeoPoint(report.endLat, report.endLng)
-                        routePoints.add(ep)
-                        mapView.overlays.add(Marker(mapView).apply {
-                            position = ep; title = "END (${report.endOdo} km)"; snippet = report.endTime
-                            icon = createNeonPinDrawable(context, android.graphics.Color.rgb(239, 68, 68), "E")
-                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                        })
-                    }
-                    if (routePoints.size >= 2) {
+
+                    if (roadPolylinePoints.size >= 2) {
                         val glowLine = Polyline().apply {
-                            setPoints(routePoints)
+                            setPoints(roadPolylinePoints)
                             outlinePaint.color = android.graphics.Color.argb(110, 34, 211, 238)
                             outlinePaint.strokeWidth = 18f
                         }
                         val coreLine = Polyline().apply {
-                            setPoints(routePoints)
+                            setPoints(roadPolylinePoints)
                             outlinePaint.color = android.graphics.Color.rgb(34, 211, 238)
                             outlinePaint.strokeWidth = 7f
                         }
-                        mapView.overlays.add(0, glowLine)
-                        mapView.overlays.add(1, coreLine)
-                        val box = BoundingBox.fromGeoPoints(routePoints)
-                        mapView.post { try { mapView.zoomToBoundingBox(box, true, 80) } catch (_: Exception) {} }
-                    } else if (routePoints.size == 1) {
-                        mapView.controller.setCenter(routePoints[0])
-                        mapView.controller.setZoom(15.0)
+                        mapView.overlays.add(glowLine)
+                        mapView.overlays.add(coreLine)
+                    }
+
+                    // START Pin
+                    if (report.startLat != null && report.startLng != null) {
+                        val sp = GeoPoint(report.startLat, report.startLng)
+                        mapView.overlays.add(Marker(mapView).apply {
+                            position = sp
+                            title = "START (${report.startOdo} km)"
+                            snippet = report.startTime
+                            icon = createLabeledPinDrawable(
+                                context,
+                                android.graphics.Color.rgb(245, 158, 11),
+                                "S",
+                                "START: ${report.startOdo} km",
+                                "${report.startTime} • Home/Start"
+                            )
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                        })
+                    }
+
+                    // Shop Stop Pins with exact Time + Distance from previous (1st = from Start/Home)
+                    report.visits.forEachIndexed { idx, v ->
+                        val vp = GeoPoint(v.lat, v.lng)
+                        val prevLat = if (idx == 0) (report.startLat ?: v.lat) else report.visits[idx - 1].lat
+                        val prevLng = if (idx == 0) (report.startLng ?: v.lng) else report.visits[idx - 1].lng
+                        val distKm = haversineKm(prevLat, prevLng, v.lat, v.lng)
+                        val distLabel = if (idx == 0) "+${distKm} km from Start" else "+${distKm} km from #${idx}"
+                        val pinColor = if (v.isNonPjp) android.graphics.Color.rgb(148, 163, 184) else android.graphics.Color.rgb(16, 185, 129)
+
+                        mapView.overlays.add(Marker(mapView).apply {
+                            position = vp
+                            title = "${v.stopNumber}. ${v.shopName}"
+                            snippet = "${v.time} | $distLabel"
+                            icon = createLabeledPinDrawable(
+                                context,
+                                pinColor,
+                                "${v.stopNumber}",
+                                "${v.stopNumber}. ${v.shopName}",
+                                "${v.time} | +${distKm} km"
+                            )
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                        })
+                    }
+
+                    // END Pin
+                    if (report.endLat != null && report.endLng != null) {
+                        val ep = GeoPoint(report.endLat, report.endLng)
+                        val lastLat = report.visits.lastOrNull()?.lat ?: (report.startLat ?: report.endLat)
+                        val lastLng = report.visits.lastOrNull()?.lng ?: (report.startLng ?: report.endLng)
+                        val endSegKm = haversineKm(lastLat, lastLng, report.endLat, report.endLng)
+                        mapView.overlays.add(Marker(mapView).apply {
+                            position = ep
+                            title = "END (${report.endOdo} km)"
+                            snippet = report.endTime
+                            icon = createLabeledPinDrawable(
+                                context,
+                                android.graphics.Color.rgb(239, 68, 68),
+                                "E",
+                                "END: ${report.endOdo} km",
+                                "${report.endTime} | +${endSegKm} km"
+                            )
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                        })
+                    }
+
+                    if (waypoints.size >= 2) {
+                        val box = BoundingBox.fromGeoPoints(waypoints)
+                        mapView.post { try { mapView.zoomToBoundingBox(box, true, 100) } catch (_: Exception) {} }
+                    } else if (waypoints.size == 1) {
+                        mapView.controller.setCenter(waypoints[0])
+                        mapView.controller.setZoom(14.5)
                     }
                     mapView.invalidate()
                 }
             )
             Row(
                 modifier = Modifier.align(Alignment.BottomCenter).padding(6.dp)
-                    .background(Color(0xD9060A10), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+                    .background(Color(0xE60B1120), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("● PJP", color = Color(0xFF10B981), fontSize = 10.sp)
-                Text("● Non-PJP", color = Color(0xFF94A3B8), fontSize = 10.sp)
-                Text("● Start", color = Color(0xFFF59E0B), fontSize = 10.sp)
-                Text("● End", color = Color(0xFFEF4444), fontSize = 10.sp)
+                Text("● PJP", color = AccentGreen, fontSize = 10.sp)
+                Text("● Non-PJP", color = MutedText, fontSize = 10.sp)
+                Text("● Start", color = AccentAmber, fontSize = 10.sp)
+                Text("● End", color = AccentRed, fontSize = 10.sp)
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             item {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0A2218)),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0E261D)),
                     modifier = Modifier.fillMaxWidth().clickable {
                         photoModalTitle = "Starting Odometer (${report.startOdo} km)"
                         photoModalBitmap = report.startPhoto
@@ -876,13 +1027,13 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
                     }
                 ) {
                     Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(26.dp).clip(CircleShape).background(Color(0xFFF59E0B)), contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(26.dp).clip(CircleShape).background(AccentAmber), contentAlignment = Alignment.Center) {
                             Text("S", color = Color.Black, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
                         }
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("START ODO: ${report.startOdo} km", color = Color(0xFFF59E0B), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text("${report.startTime} • ${report.startAddress}", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                            Text("START ODO: ${report.startOdo} km", color = AccentAmber, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("${report.startTime} • ${report.startAddress}", color = MutedText, fontSize = 11.sp)
                         }
                         Text(if (report.startPhoto != null) "📷" else "•", fontSize = 16.sp)
                     }
@@ -891,16 +1042,20 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
 
             items(report.visits.size) { i ->
                 val v = report.visits[i]
-                val segKm = if (i > 0) haversineKm(report.visits[i - 1].lat, report.visits[i - 1].lng, v.lat, v.lng) else 0.0
+                val prevLat = if (i == 0) (report.startLat ?: v.lat) else report.visits[i - 1].lat
+                val prevLng = if (i == 0) (report.startLng ?: v.lng) else report.visits[i - 1].lng
+                val segKm = haversineKm(prevLat, prevLng, v.lat, v.lng)
+                val segNote = if (i == 0) "+${segKm} km (from Start)" else "+${segKm} km (from #${i})"
                 val timeGap = if (i > 0) formatDurationGap(report.visits[i - 1].millis, v.millis) else ""
-                val badgeColor = if (v.isNonPjp) Color(0xFF94A3B8) else Color(0xFF10B981)
+                val badgeColor = if (v.isNonPjp) MutedText else AccentGreen
+
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                    colors = CardDefaults.cardColors(containerColor = CardBg),
                     modifier = Modifier.fillMaxWidth().clickable {
                         photoModalTitle = "${v.stopNumber}. ${v.shopName}"
                         photoModalBitmap = v.photo
                         photoModalSub = buildString {
-                            append("${v.time} • ${v.address}")
+                            append("${v.time} • $segNote\n${v.address}")
                             if (v.isNonPjp) append("\nNon-PJP Counter | GST: ${v.gstNumber}")
                             if (v.description.isNotBlank()) append("\nNote: ${v.description}")
                         }
@@ -913,9 +1068,9 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(if (v.isNonPjp) "${v.shopName} (Non-PJP)" else v.shopName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text("${v.time}${if (i > 0) "  |  +${segKm} km" else ""}${if (timeGap.isNotBlank()) "  |  ⏱ $timeGap" else ""}", color = Color(0xFF22D3EE), fontSize = 11.sp)
-                            if (v.isNonPjp && v.gstNumber.isNotBlank()) Text("GST: ${v.gstNumber}", color = Color(0xFF94A3B8), fontSize = 10.sp)
-                            if (v.description.isNotBlank()) Text("Note: ${v.description}", color = Color(0xFFF59E0B), fontSize = 11.sp)
+                            Text("${v.time}  |  $segNote${if (timeGap.isNotBlank()) "  |  ⏱ $timeGap" else ""}", color = AccentCyan, fontSize = 11.sp)
+                            if (v.isNonPjp && v.gstNumber.isNotBlank()) Text("GST: ${v.gstNumber}", color = MutedText, fontSize = 10.sp)
+                            if (v.description.isNotBlank()) Text("Note: ${v.description}", color = AccentAmber, fontSize = 11.sp)
                         }
                         Text(if (v.photo != null) "📷" else "•", fontSize = 16.sp)
                     }
@@ -925,7 +1080,7 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
             if (report.endOdo != null) {
                 item {
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF2D1618)),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF2B1418)),
                         modifier = Modifier.fillMaxWidth().clickable {
                             photoModalTitle = "Ending Odometer (${report.endOdo} km)"
                             photoModalBitmap = report.endPhoto
@@ -933,13 +1088,13 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
                         }
                     ) {
                         Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(26.dp).clip(CircleShape).background(Color(0xFFEF4444)), contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(26.dp).clip(CircleShape).background(AccentRed), contentAlignment = Alignment.Center) {
                                 Text("E", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
                             }
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
-                                Text("END ODO: ${report.endOdo} km", color = Color(0xFFEF4444), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                Text("${report.endTime} • ${report.endAddress}", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                Text("END ODO: ${report.endOdo} km", color = AccentRed, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("${report.endTime} • ${report.endAddress}", color = MutedText, fontSize = 11.sp)
                             }
                             Text(if (report.endPhoto != null) "📷" else "•", fontSize = 16.sp)
                         }
@@ -950,12 +1105,12 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
             if (report.pendingShops.isNotEmpty()) {
                 item {
                     Spacer(Modifier.height(4.dp))
-                    Text("MISSED COUNTERS (${report.pendingShops.size})", color = Color(0xFFEF4444), fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("MISSED COUNTERS (${report.pendingShops.size})", color = AccentRed, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                 }
                 items(report.pendingShops) { missed ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1014)), modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(10.dp).clip(CircleShape).background(Color(0xFFEF4444)))
+                            Box(Modifier.size(10.dp).clip(CircleShape).background(AccentRed))
                             Spacer(Modifier.width(10.dp))
                             Text("${missed.shopName}  •  ${missed.location}", color = Color(0xFFCBD5E1), fontSize = 12.sp)
                         }
@@ -965,20 +1120,21 @@ fun NeonVisualRouteMapScreen(report: DailyExecutiveReport, onBack: () -> Unit) {
         }
 
         Spacer(Modifier.height(8.dp))
+        // Screenshot-Ready Bottom Dual Total Bar
         Row(
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFF0F172A))
-                .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f), RoundedCornerShape(12.dp)).padding(12.dp),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(CardBg)
+                .border(1.dp, AccentAmber.copy(alpha = 0.6f), RoundedCornerShape(12.dp)).padding(12.dp),
             horizontalArrangement = Arrangement.SpaceEvenly
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("TOTAL ODOMETER DISTANCE", color = Color(0xFF94A3B8), fontSize = 9.sp)
-                Text(if (report.endOdo != null) "${report.travelledKm} km" else "LIVE", color = Color(0xFFF59E0B), fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                Text("TOTAL ODOMETER DISTANCE", color = MutedText, fontSize = 9.sp)
+                Text(if (report.endOdo != null) "${report.travelledKm} km" else "LIVE", color = AccentAmber, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                 Text("Start: ${report.startOdo} • End: ${report.endOdo ?: "-"}", color = Color.Gray, fontSize = 9.sp)
             }
             Box(Modifier.width(1.dp).height(44.dp).background(Color(0xFF334155)))
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("ACTUAL ROAD DISTANCE (GPS)", color = Color(0xFF94A3B8), fontSize = 9.sp)
-                Text("$totalGpsKm km", color = Color(0xFF22D3EE), fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                Text("ACTUAL ROUTE DISTANCE (GPS)", color = MutedText, fontSize = 9.sp)
+                Text("$totalRoadKm km", color = AccentCyan, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                 Text("${report.visits.size} Visits • ${report.pendingShops.size} Missed", color = Color.Gray, fontSize = 9.sp)
             }
         }
@@ -1011,11 +1167,11 @@ fun AdminPjpPanelScreen(executives: MutableList<ExecutiveMember>, onOpenSettings
         AdminTopHeader("WEEKLY PJP UPLOAD", "Paste Excel rows (A–AL) per executive", onOpenSettings)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(executives) { exec ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
+                Card(colors = CardDefaults.cardColors(containerColor = CardBg)) {
                     Row(Modifier.padding(14.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(exec.name, fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("${exec.district} • ${exec.routeDay} • ${exec.pjpShops.size} shops", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                            Text("${exec.district} • ${exec.routeDay} • ${exec.pjpShops.size} shops", fontSize = 12.sp, color = MutedText)
                         }
                         Button(onClick = { selectedExecForPjp = exec; routeDayInput = exec.routeDay; shopsTextInput = "" }) {
                             Text("Paste PJP", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -1036,7 +1192,7 @@ fun AdminPjpPanelScreen(executives: MutableList<ExecutiveMember>, onOpenSettings
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(value = shopsTextInput, onValueChange = { shopsTextInput = it }, label = { Text("Paste PHNX DEALER DATA rows") }, modifier = Modifier.fillMaxWidth().height(150.dp))
                     Spacer(Modifier.height(6.dp))
-                    Text("Detected $count valid shops", color = if (count > 0) Color(0xFF10B981) else Color.Gray, fontSize = 12.sp)
+                    Text("Detected $count valid shops", color = if (count > 0) AccentGreen else Color.Gray, fontSize = 12.sp)
                 }
             },
             confirmButton = {
@@ -1062,7 +1218,7 @@ fun ShiftConsentScreen(executiveName: String, onStartShift: () -> Unit, onLogout
     Column(modifier = Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
         Text("Welcome, $executiveName", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
         Spacer(Modifier.height(12.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
+        Card(colors = CardDefaults.cardColors(containerColor = CardBg)) {
             Text("GPS tracking & camera run ONLY during your active shift and stop automatically when you end your shift.", modifier = Modifier.padding(16.dp), color = Color.LightGray, fontSize = 13.sp)
         }
         Spacer(Modifier.height(20.dp))
@@ -1096,11 +1252,11 @@ fun CompulsoryOdometerScreen(title: String, subtitle: String, onConfirm: (String
     val lngStr = String.format(Locale.US, "%.5f", lng)
 
     Column(modifier = Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-        Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF59E0B))
+        Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = AccentAmber)
         Text(subtitle, fontSize = 13.sp, color = Color.LightGray)
         Spacer(Modifier.height(10.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0A2218)), modifier = Modifier.fillMaxWidth()) {
-            Text("📍 Live GPS: $addr\n$latStr, $lngStr", color = Color(0xFF10B981), fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0E261D)), modifier = Modifier.fillMaxWidth()) {
+            Text("📍 Live GPS: $addr\n$latStr, $lngStr", color = AccentGreen, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
         }
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(value = reading, onValueChange = { if (it.matches(Regex("^\\d*(\\.\\d?)?$"))) reading = it }, label = { Text("Odometer KM") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
@@ -1182,25 +1338,25 @@ fun ExecutivePjpWorkflowScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("LIVE SHIFT • ${executive.name}", fontWeight = FontWeight.ExtraBold, color = Color(0xFF22D3EE), fontSize = 18.sp)
-        Text("Start ODO: $startOdometer km • 📍 $endAddr", fontSize = 11.sp, color = Color(0xFF10B981))
+        Text("LIVE SHIFT • ${executive.name}", fontWeight = FontWeight.ExtraBold, color = AccentCyan, fontSize = 18.sp)
+        Text("Start ODO: $startOdometer km • 📍 $endAddr", fontSize = 11.sp, color = AccentGreen)
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Today's PJP (${displayed.count { it.status == "VISITED" }}/${displayed.size})", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            TextButton(onClick = { showAllDays = !showAllDays }) { Text(if (showAllDays) "Today Only" else "Show All", color = Color(0xFFF59E0B)) }
+            TextButton(onClick = { showAllDays = !showAllDays }) { Text(if (showAllDays) "Today Only" else "Show All", color = AccentAmber) }
         }
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(displayed) { shop ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
+                Card(colors = CardDefaults.cardColors(containerColor = CardBg)) {
                     Row(Modifier.padding(12.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         if (shop.photoBitmap != null) Image(bitmap = shop.photoBitmap.asImageBitmap(), contentDescription = "Photo", contentScale = ContentScale.Crop, modifier = Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)))
-                        else Box(Modifier.size(12.dp).clip(CircleShape).background(if (shop.status == "MISSED") Color(0xFFEF4444) else Color(0xFF64748B)))
+                        else Box(Modifier.size(12.dp).clip(CircleShape).background(if (shop.status == "MISSED") AccentRed else Color(0xFF64748B)))
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(shop.shopName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text("${shop.location} • ${shop.visitDay}", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                            Text("${shop.location} • ${shop.visitDay}", color = MutedText, fontSize = 11.sp)
                         }
-                        if (shop.status == "VISITED") Text("✓ Visited", color = Color(0xFF10B981), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        if (shop.status == "VISITED") Text("✓ Visited", color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 11.sp)
                         else Button(onClick = { activeShop = shop; shopCam.launch(null) }, modifier = Modifier.height(34.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
                             Text("GPS Cam", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
@@ -1210,10 +1366,10 @@ fun ExecutivePjpWorkflowScreen(
         }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = { nonPjpName = ""; nonPjpGst = ""; nonPjpDesc = ""; nonPjpPhoto = null; showNonPjpDialog = true }, modifier = Modifier.fillMaxWidth().height(46.dp)) {
-            Text("+ ADD NON-PJP COUNTER", color = Color(0xFF22D3EE), fontWeight = FontWeight.Bold)
+            Text("+ ADD NON-PJP COUNTER", color = AccentCyan, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(8.dp))
-        Button(onClick = { showEndDialog = true }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)), modifier = Modifier.fillMaxWidth().height(52.dp)) {
+        Button(onClick = { showEndDialog = true }, colors = ButtonDefaults.buttonColors(containerColor = AccentRed), modifier = Modifier.fillMaxWidth().height(52.dp)) {
             Text("END SHIFT & CAPTURE ENDING ODOMETER", color = Color.White, fontWeight = FontWeight.Bold)
         }
     }
@@ -1235,7 +1391,7 @@ fun ExecutivePjpWorkflowScreen(
                     pendingPhoto = null; activeShop = null
                 }) { Text("Save Visit", color = Color.Black) }
             },
-            dismissButton = { TextButton(onClick = { shopCam.launch(null) }) { Text("Retake Photo", color = Color(0xFFF59E0B)) } }
+            dismissButton = { TextButton(onClick = { shopCam.launch(null) }) { Text("Retake Photo", color = AccentAmber) } }
         )
     }
 
@@ -1279,7 +1435,7 @@ fun ExecutivePjpWorkflowScreen(
             title = { Text("Ending Odometer & HD GPS Photo") },
             text = {
                 Column {
-                    Text("📍 $endAddr", color = Color(0xFF10B981), fontSize = 11.sp)
+                    Text("📍 $endAddr", color = AccentGreen, fontSize = 11.sp)
                     Spacer(Modifier.height(6.dp))
                     OutlinedTextField(value = endOdo, onValueChange = { if (it.matches(Regex("^\\d*(\\.\\d?)?$"))) endOdo = it }, label = { Text("Ending Odometer KM") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(8.dp))
